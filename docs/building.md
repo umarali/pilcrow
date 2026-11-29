@@ -47,7 +47,9 @@ defaults delete org.pilcrow.app
 ```
 
 To reset consent for just one service, use `ScreenCapture` or `Microphone`
-in place of `All`. Reopen the bundle
+in place of `All`. You can keep your settings: after a Screen Recording reset,
+**Open Settings ↗** asks macOS again, which brings back its prompt and lists
+Pilcrow in System Settings. Reopen the bundle
 and follow [Manual testing](manual-testing.md).
 
 ## Release

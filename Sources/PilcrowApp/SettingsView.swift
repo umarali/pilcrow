@@ -96,6 +96,25 @@ struct SettingsStoryView: View {
     private var opaqueSurface: Color { dark ? Color(white: 0.16) : Color(white: 0.98) }
 
     var body: some View {
+        // Scroll only when the window is shorter than Settings, as on a small display. The ideal
+        // height, which sizes the window, is always the full stack's.
+        ViewThatFits(in: .vertical) {
+            story
+            ScrollView(.vertical) { story }
+        }
+        .frame(width: 440)
+        .background {
+            Color(nsColor: .windowBackgroundColor)
+            LinearGradient(stops: [
+                .init(color: accent.opacity(dark ? 0.26 : 0.30), location: 0),
+                .init(color: accent.opacity(dark ? 0.08 : 0.12), location: 0.28),
+                .init(color: .clear, location: 0.63),
+                .init(color: accent.opacity(0.07), location: 1)
+            ], startPoint: .topLeading, endPoint: .bottom)
+        }
+    }
+
+    private var story: some View {
         VStack(alignment: .leading, spacing: 12) {
             header.padding(.horizontal, 8).padding(.bottom, 3)
             // No GlassEffectContainer: live windows composite its merged glass over the cards' content.
@@ -113,16 +132,7 @@ struct SettingsStoryView: View {
             footer.padding(.horizontal, 12)
         }
         .padding(.horizontal, 16).padding(.top, 38).padding(.bottom, 18)
-        .frame(width: 440, alignment: .leading)
-        .background {
-            Color(nsColor: .windowBackgroundColor)
-            LinearGradient(stops: [
-                .init(color: accent.opacity(dark ? 0.26 : 0.30), location: 0),
-                .init(color: accent.opacity(dark ? 0.08 : 0.12), location: 0.28),
-                .init(color: .clear, location: 0.63),
-                .init(color: accent.opacity(0.07), location: 1)
-            ], startPoint: .topLeading, endPoint: .bottom)
-        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var header: some View {
