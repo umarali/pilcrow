@@ -28,7 +28,8 @@
 4. **Record words.** `VoiceNarration` feeds microphone audio to `SpeechAnalyzer` using
    `SpeechTranscriber` or `DictationTranscriber`. The app turns result ranges into estimated word
    times on the same uptime clock used for pen events. Overlapping hypotheses are reconciled
-   before the words reach Core.
+   before the words reach Core. The caption shows the latest words beside the pill. After a pause,
+   it uses the same word assignment as the fix list, computed off the main thread.
 5. **Finish.** The shortcut, Esc, pill, menu or display reconfiguration closes the overlay.
    Finish waits for bounded speech and capture outcomes, then seals the session. Sealing freezes
    the session and turns any pending frames into failures. An empty message produces no capture.
@@ -84,8 +85,8 @@ Files are named after what they do. These are the entry points:
 
 - **Session flow:** `PilcrowApp/AppDelegate.swift` owns the menu and starts sessions. `AnnotationSession.swift` runs a session from first stroke to Finish. `Overlay.swift` hosts the canvas and its mouse events, and `Toolbar.swift` shows the pill.
 - **Capture and context:** `Capture.swift` covers ScreenCaptureKit stills and permission probes. `WindowContext.swift` finds the window under the first mark. `MarkTextRecognition.swift` runs Vision OCR.
-- **Voice:** `VoiceNarration.swift` handles the microphone and analyzer segments. `VoiceSegment.swift` reconciles results, and `VoiceTiming.swift` maps them onto the session clock.
+- **Voice:** `VoiceNarration.swift` handles the microphone and analyzer segments. `VoiceSegment.swift` reconciles results, and `VoiceTiming.swift` maps them onto the session clock. `PilcrowApp/LiveWordsPanel.swift` draws the caption beside the pill. See the [caption timing tests](../Tests/PilcrowCoreTests/LiveWordsTests.swift) and [offscreen rendering test](../Tests/PilcrowAppTests/LiveWordsViewTests.swift).
 - **Export and delivery:** `Export.swift` and `ExportCaptions.swift` write the PNGs and messages. `OutboxStore.swift` publishes and prunes captures. `FinishHUD.swift` handles the clipboard and receipt, `ApprovalPreview.swift` is Review, and `DeliveryText.swift` builds Terminal send scripts.
 - **Settings:** `SettingsView.swift`, `SettingsWindow.swift`, `ShortcutSettings.swift`, `PilcrowColour.swift` and `Permissions.swift`.
-- **Core rules:** `Session.swift`, `ShapeRecognizer.swift`, `Aligner.swift`, `FixList.swift`, `MessageBuilder.swift` and `Geometry.swift`. See [Where the rules live](#where-the-rules-live).
+- **Core rules:** `Session.swift`, `ShapeRecognizer.swift`, `Aligner.swift`, `FixList.swift`, `MessageBuilder.swift` and `Geometry.swift`. `PilcrowCore/LiveWords.swift` handles caption timing and chooses which instruction to show. See [Where the rules live](#where-the-rules-live).
 - **MCP:** `PilcrowMCP/Server.swift` handles JSON-RPC and file validation. `main.swift` runs the stdio loop.

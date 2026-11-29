@@ -236,20 +236,37 @@ final class UIReviewFixTests: XCTestCase {
         XCTAssertTrue(state.update(shiftHeld: true, now: 0.10 + ShiftArming.delay))
     }
     func testMouseIsCapturedAsSoonAsShiftIsHeldButRingWaits() {
-        let early = PointerTargets(activeStroke: nil, underPointer: 2, aboveToolbar: false, shiftHeld: true, armed: false)
+        let early = PointerTargets(activeStroke: nil, underPointer: 2, aboveToolbar: false, shiftHeld: true, armed: false, foreignLeftPress: false)
         XCTAssertEqual(early.capture, 2)
         XCTAssertNil(early.ring)
-        let armed = PointerTargets(activeStroke: nil, underPointer: 2, aboveToolbar: false, shiftHeld: true, armed: true)
-        XCTAssertEqual(armed, PointerTargets(activeStroke: nil, underPointer: 2, aboveToolbar: false, shiftHeld: true, armed: true))
+        let armed = PointerTargets(activeStroke: nil, underPointer: 2, aboveToolbar: false, shiftHeld: true, armed: true, foreignLeftPress: false)
+        XCTAssertEqual(armed.capture, 2)
         XCTAssertEqual(armed.ring, 2)
-        let released = PointerTargets(activeStroke: nil, underPointer: 2, aboveToolbar: false, shiftHeld: false, armed: false)
+        let released = PointerTargets(activeStroke: nil, underPointer: 2, aboveToolbar: false, shiftHeld: false, armed: false, foreignLeftPress: false)
         XCTAssertNil(released.capture)
         XCTAssertNil(released.ring)
-        let overPill = PointerTargets(activeStroke: nil, underPointer: 2, aboveToolbar: true, shiftHeld: true, armed: true)
+        let overPill = PointerTargets(activeStroke: nil, underPointer: 2, aboveToolbar: true, shiftHeld: true, armed: true, foreignLeftPress: false)
         XCTAssertNil(overPill.capture)
-        let drawing = PointerTargets(activeStroke: 1, underPointer: 2, aboveToolbar: true, shiftHeld: false, armed: false)
+        let drawing = PointerTargets(activeStroke: 1, underPointer: 2, aboveToolbar: true, shiftHeld: false, armed: false, foreignLeftPress: true)
         XCTAssertEqual(drawing.capture, 1)
         XCTAssertEqual(drawing.ring, 1)
+    }
+    func testShiftDoesNotCaptureAnOutsidePressAlreadyInProgress() {
+        for armed in [false, true] {
+            let held = PointerTargets(activeStroke: nil, underPointer: 2, aboveToolbar: false,
+                                      shiftHeld: true, armed: armed, foreignLeftPress: true)
+            XCTAssertNil(held.capture)
+            XCTAssertNil(held.ring)
+        }
+
+        let released = PointerTargets(activeStroke: nil, underPointer: 2, aboveToolbar: false,
+                                      shiftHeld: true, armed: false, foreignLeftPress: false)
+        XCTAssertEqual(released.capture, 2)
+        XCTAssertNil(released.ring)
+
+        let drawing = PointerTargets(activeStroke: 2, underPointer: 3, aboveToolbar: false,
+                                     shiftHeld: false, armed: false, foreignLeftPress: true)
+        XCTAssertEqual(drawing.capture, 2)
     }
     func testQuickShiftMouseDownArmsImmediatelyUntilRelease() {
         var state = ShiftArming()

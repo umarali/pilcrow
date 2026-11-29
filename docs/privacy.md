@@ -14,7 +14,7 @@ Pilcrow does not need Accessibility or Input Monitoring. It registers its Start 
 ## What a capture contains
 
 - **Screenshots of each marked display.** A screenshot shows the whole display, including unrelated windows and notifications, not just the area you marked. Pilcrow leaves its own windows out. Each mark also gets a close-up crop.
-- **Your words.** Speech is transcribed on your Mac by Apple's SpeechAnalyzer. Audio is never saved. The full transcript is kept, including words spoken for a mark you later undid.
+- **Your words.** Speech is transcribed on your Mac by Apple's SpeechAnalyzer. Your words can appear beside the pill while you talk and briefly after you pause. Anyone viewing a shared screen can see the caption. Pilcrow leaves it out of its screenshots. Audio is never saved. The full transcript is kept, including words spoken for a mark you later undid.
 - **App and window names.** Each screenshot is labelled with the app name and window title under its first mark, or the frontmost window on that display if there is none. The capture's manifest also stores the app's bundle ID. Pilcrow doesn't ask browsers for URLs, but a URL visible on screen or in a window title ends up in the capture.
 - **On-screen text** under each mark, recognized on your Mac with Apple's Vision framework.
 - **Local diagnostics, never sent to an agent.** `strokes.json` holds your mark shapes and timing. `debug/voice.json` holds the recognized words and their timings.

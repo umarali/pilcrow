@@ -64,13 +64,30 @@ public struct FixList: Sendable, Equatable, Codable {
     public let transcript: String
     public let items: [FixItem]
 
+    struct Attribution {
+        let indices: [Int]
+        let words: String
+        let isFinal: Bool
+    }
+
+    /// Shared word assignment for fix lines and the live caption.
+    static func attribution(session: Session, sortedWords: [TranscriptWord]) -> [MarkID: Attribution] {
+        guard !sortedWords.isEmpty, !session.strokes.isEmpty else { return [:] }
+        let cleanup = TranscriptCleanup(sortedWords: sortedWords, languageCode: session.transcriptLanguageCode)
+        let contexts = Aligner.contexts(words: cleanup.words, strokes: session.strokes,
+                                        hasText: cleanup.cleanedText.map { !$0.isEmpty })
+        return Dictionary(uniqueKeysWithValues: session.liveMarks.compactMap { stroke in
+            guard let indices = contexts[stroke.id], let last = indices.last else { return nil }
+            return (stroke.id, Attribution(indices: indices, words: cleanup.text(for: indices),
+                                           isFinal: cleanup.words[last].isFinal))
+        })
+    }
+
     public static func build(session: Session, onlyFinal: Bool = false, visibleText: [MarkID: String] = [:]) -> FixList {
         let words = Aligner.sortedWords(session.words, onlyFinal: onlyFinal)
         let tokens = Aligner.place(sortedWords: words, sortedStrokes: Aligner.sortedLiveStrokes(session.strokes),
                                    toleratesWordStarts: true)
-        let cleanup = TranscriptCleanup(sortedWords: words, languageCode: session.transcriptLanguageCode)
-        let contexts = Aligner.contexts(words: cleanup.words, strokes: session.strokes,
-                                        hasText: cleanup.cleanedText.map { !$0.isEmpty })
+        let assigned = attribution(session: session, sortedWords: words)
         let names = MessageBuilder.filenames(for: session)
         let frames = Dictionary(uniqueKeysWithValues: session.frames.map { ($0.id, $0) })
         let live = session.liveMarks
@@ -87,7 +104,7 @@ public struct FixList: Sendable, Equatable, Codable {
             return FixItem(mark: stroke.id, frameID: stroke.frameID,
                            imageName: names[stroke.frameID] ?? "screenshot unavailable", cropName: "mark-\(stroke.id.rawValue).png",
                            cropRect: crop.rect, outputSize: crop.size, unavailableReason: crop.reason,
-                           words: cleanup.text(for: contexts[stroke.id, default: []]), shape: shape,
+                           words: assigned[stroke.id]?.words ?? "", shape: shape,
                            visibleText: visibleText[stroke.id].flatMap(VisibleText.concise), frameContext: frames[stroke.frameID]?.context)
         }
         return FixList(transcript: TranscriptRenderer.render(tokens: tokens), items: items)

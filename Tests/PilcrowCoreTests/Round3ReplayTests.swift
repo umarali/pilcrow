@@ -2,13 +2,16 @@ import Foundation
 import XCTest
 @testable import PilcrowCore
 
-final class Round3ReplayTests: XCTestCase {
-    private func replay(_ name: String, limit: Int = .max) throws -> Session {
+extension StrokeRecording {
+    static func fixture(named name: String) throws -> Self {
         let url = try XCTUnwrap(Bundle.module.url(forResource: name, withExtension: "json",
                                                   subdirectory: "live-round3"))
-        let capture = try JSONDecoder().decode(StrokeRecording.self, from: Data(contentsOf: url))
+        return try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
+    }
+
+    func replaySession(limit: Int = .max) throws -> Session {
         var session = Session()
-        for record in capture.strokes.prefix(limit) {
+        for record in strokes.prefix(limit) {
             if !session.frames.contains(where: { $0.id == record.frameID }) {
                 let frame = Frame(id: record.frameID, displayID: 1, boundsInPoints: record.frameSize)
                 try session.addFrame(frame)
@@ -23,7 +26,9 @@ final class Round3ReplayTests: XCTestCase {
         }
         return session
     }
+}
 
+final class Round3ReplayTests: XCTestCase {
     private func kind(_ mark: Stroke) -> String {
         switch mark.shape {
         case .area(.rectangle): "box"
@@ -36,7 +41,7 @@ final class Round3ReplayTests: XCTestCase {
     }
 
     func testCaptureAReplaysBoxesAndArrows() throws {
-        let session = try replay("capture-a")
+        let session = try StrokeRecording.fixture(named: "capture-a").replaySession()
         XCTAssertEqual(session.liveMarks.map(\.id), [1, 2, 3, 4, 5, 6, 7, 8, 9])
         XCTAssertEqual(session.liveMarks.map(kind), ["box", "arrow", "box", "box", "arrow", "box", "arrow", "mark", "arrow"])
         let byID = Dictionary(uniqueKeysWithValues: session.strokes.map { ($0.id, $0) })
@@ -58,16 +63,49 @@ final class Round3ReplayTests: XCTestCase {
         XCTAssertEqual(session.nextMarkNumber, 10)
 
         // The original shaft was already an arrow, so undo removes both gestures.
-        var prefix = try replay("capture-a", limit: 6)
+        var prefix = try StrokeRecording.fixture(named: "capture-a").replaySession(limit: 6)
         prefix.undoLatestMark(in: Set(prefix.frames.map(\.id)))
         XCTAssertEqual(prefix.liveMarks.map(\.id), [1, 2, 3, 4])
         XCTAssertTrue(prefix.strokes[4].isDeleted)
         XCTAssertTrue(prefix.strokes[5].isDeleted)
     }
 
+    func testCaptureBMark2AtHalfSizeWithNoisySamples() throws {
+        let capture = try StrokeRecording.fixture(named: "capture-b")
+        let stroke = try XCTUnwrap(capture.strokes.first { $0.id == 2 })
+        var spaced = [try XCTUnwrap(stroke.points.first)]
+        for point in stroke.points.dropFirst().dropLast() {
+            let previous = spaced[spaced.count - 1]
+            // Keep at least 3 pt between interior samples at half size.
+            if hypot(point.x - previous.x, point.y - previous.y) >= 6 { spaced.append(point) }
+        }
+        spaced.append(try XCTUnwrap(stroke.points.last))
+        for amplitude in [0.5, 1, 1.5, 2] {
+            for phase in 0..<12 {
+                let points = spaced.enumerated().map { index, point in
+                    let t = Double(index + phase)
+                    return Point(x: point.x * 0.5 + amplitude * sin(2.4 * t),
+                                 y: point.y * 0.5 + amplitude * cos(3.6 * t))
+                }
+                let shape = ShapeRecognizer.classify(framePoints: points, frameSize: stroke.frameSize,
+                                                     existingMarks: []).shape
+                guard case .area(.ellipse) = shape else {
+                    XCTFail("Capture-b mark 2 at half size, noise \(amplitude) pt, phase \(phase)")
+                    continue
+                }
+            }
+        }
+    }
+
     func testCaptureBReplaysEllipsesAndBoxes() throws {
-        let session = try replay("capture-b")
+        let session = try StrokeRecording.fixture(named: "capture-b").replaySession()
         XCTAssertEqual(session.liveMarks.map(\.id), [1, 2, 3, 4, 5])
         XCTAssertEqual(session.liveMarks.map(kind), ["ellipse", "ellipse", "box", "box", "box"])
+        // The small gap at this corner is an ordinary join on a full-size box.
+        guard case .area(.rectangle(let bounds)) = session.liveMarks[3].shape else {
+            return XCTFail("Expected capture-b mark 4 to remain a box")
+        }
+        XCTAssertEqual(bounds.origin.x, 248.93, accuracy: 0.01)
+        XCTAssertEqual(bounds.size.width, 148.00, accuracy: 0.01)
     }
 }

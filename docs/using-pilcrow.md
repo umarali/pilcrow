@@ -25,10 +25,12 @@ Every mark gets a number badge in your Pilcrow colour. A finished mark's number 
 | ⇧-click | A **point**: a pin on one spot |
 | A rough rectangle | A tidy **box** |
 | A rough circle or ellipse | A tidy **oval** or **circle** |
-| Any other closed loop | An **area**: your ink, as drawn |
+| A deeply indented or irregular closed loop | An **area**: your ink, as drawn |
 | A line | Your ink, or an **arrow** (see below) |
 
-Pilcrow tidies a shape only when it is confident. If it isn't sure, your ink stays as drawn. A loop with a long tail also keeps its ink.
+If you draw an oval and finish alongside the starting edge, Pilcrow can tidy the loop even when the two ends miss each other.
+
+You can start a circle a little inside the rim, move out and circle back to the join. You can also finish with a short inward hook. The same works at a clear box corner. On a 100 pt circle, an inside hook can go up to 30 pt deep and travel up to 50 pt if the loop closes tightly. Pilcrow can trim an outside lead-in up to 40% of the loop's perimeter. A long line ending in a small loop, a strike through a circle, or a heart with a deep cleft keeps its ink. A squat heart with a shallow cleft can still be tidied into an oval.
 
 ### Arrows
 
@@ -44,6 +46,8 @@ A fairly straight line becomes an arrow when it starts or ends at another mark, 
 ## Talking
 
 Turn voice on in Settings with **Turn On…** under Microphone. Pilcrow asks for microphone access and downloads Apple's on-device speech model if needed. After that, voice starts with every session, and the pill shows a level dot. Transcription runs on your Mac, in your system language if Apple supports it and US English otherwise. Pilcrow never saves audio.
+
+As you talk, your latest words appear beside the pill. Dim words can still change and bright words are final. When you pause, the newest settled instruction briefly shows which marks got it. You'll see up to three numbered badges and a `+N` count for any others.
 
 Talk naturally, and Pilcrow assigns your words to marks by timing:
 

@@ -170,6 +170,7 @@ project that some ideas came from. For current behaviour, see the
 - **Decision:** While drawing, the pill is a mic dot and "esc" (click it to finish); a red ring at the pointer shows that ⇧ is drawing; a one-line hint sits by the pointer for the first few sessions only. No mark count, Undo, Clear pass or live caption; errors still show. After Finish the HUD is a receipt: thumbnail with count, "Copied · ⌘V", "click to review"; no icons; it fades on its own. Discard and agent sends live in Review and the ¶ menu. Shortcuts are at most two keys (one modifier other than ⇧ plus one key, or a single F-key): default ⌥D starts and finishes, Esc also finishes, ⌘Z undoes. ¶ → Shortcuts… opens a small window with two recorders (Start / finish, Undo mark).
 - **Supersedes:** D-24's HUD icons; the previous three-modifier start default.
 - **Status:** Active; in progress.
+- **See also:** [D-36](#d-36--live-words-beside-the-pill) adds a caption beside the pill.
 
 ### D-27 · Clipboard keeps text and images; per-mark words follow the sentence
 - **When / who:** 2026-11-21 · User chose to keep text + images after T3 Code pasted only the images; Claude set the word rule after the live transcript showed repeats and misassigned words
@@ -188,6 +189,8 @@ project that some ideas came from. For current behaviour, see the
 **Amendment · 2026-11-21, review re-check.** The tip look-ahead applies only to strokes that already show as arrows (a drawn head or a source link), so a plain line ending near a mark stays a line. Links to undone marks count as free ends, so a redrawn target takes them over. A head whose shaft was undone cannot absorb new ink. Two-barb contact precision, the start-end head rule, consistent undo grouping for multi-part heads and the start-end margin cliff are in the backlog.
 
 **Amendment · 2026-11-23.** Scale box edge deviation with the edge chord, capped by the short side, and keep the drawn loop bounds. A V can set the head at either end. A single barb must touch the pen-up end within 6 pt. Two consecutive barbs can reach 14 pt when they open back on opposite sides, have similar lengths and meet the 3 s gesture windows. V legs use chord deviation to tolerate sample jitter. A stroke with a head or target can look back from its start by up to `min(40, 0.15 × chord)` pt. Undo handles all absorbed heads together and restores the shaft's pre-head shape and direction when they changed. It removes the shaft when the visible result was already the same. A restored shaft's head window also runs for 3 s after undo.
+
+**Amendment · 2026-11-26.** The seam and lead-in rules continued in [D-37](#d-37--tidy-closed-loops-and-keep-the-mouse-with-its-original-target), [D-38](#d-38--preserve-interior-strokes-and-deeply-indented-loops) and [D-39](#d-39--allow-oval-starts-just-inside-the-seam). [D-40](#d-40--recognize-short-hooks-at-either-end-of-a-loop) gives the current rules.
 
 
 ### D-29 · Mark badge icons
@@ -253,3 +256,50 @@ project that some ideas came from. For current behaviour, see the
 - **D-32.** Document badge positions as first choices subject to collision handling, including mid-shaft for arrows linked at both ends.
 - **D-33.** Settings step numerals choose a dark foreground when white has below 3:1 contrast against the actual fill. The Microphone pill shows the current status and offers an action when available. The successful copy notice ends with its receipt (D-30).
 - **D-35.** Cap the app name and window title at 120 characters each. Pad OCR crops, process smaller ones first and skip any above 1 million source pixels. Areas require whole words. Pins and arrow tips use one clear, fully visible label nearby. Skip OCR when there is no eligible work. A single-mark MCP fetch includes its frame header when present.
+
+### D-36 · Live words beside the pill
+- **When / who:** 2026-11-26 · User, after the Astra 6.2 / Fable 5.2 UX review.
+- **Decision:** Show a one-line caption beside the pill while listening. Dim draft words. After at least 0.7 seconds without new words, show one instruction per pause. Choose the newest settled instruction using the same word assignment as Finish. Show up to three mark badges and a `+N` count for the rest. Clear the caption 1.5 seconds after its last update. Pen-down clears a settled instruction. Moving the pointer into the caption area hides it until you speak again with the pointer outside. Keep the pill's Finish target separate and exclude the caption from Pilcrow screenshots.
+- **Why:** A glance shows what Pilcrow heard and which marks got the instruction.
+- **Supersedes:** D-26's "no live caption".
+- **Status:** Implemented with Core tests. Live behavior awaits the checks in [Manual testing](manual-testing.md#voice).
+
+### D-37 · Tidy closed loops and keep the mouse with its original target
+- **When / who:** 2026-11-26 · User, after a live test.
+- **Decision:** Trim a long lead-in when the ink clearly returns to the loop. Allow rounded, tightly closed loops with a pointed end or shallow bow to become ovals. Keep deeper dents and long exits as ink. Start marks only on mouse-down delivered to the canvas. A press that starts in another app stays there until release.
+- **Why:** The live capture kept two intended circles as ink and added a pin while Finder drew a marquee.
+- **Supersedes:** D-28's rule to keep all tails beyond the loop margin and its stricter oval fit for tightly closed loops.
+- **Status:** Covered by replay and input tests. Live checks are listed in [Manual testing](manual-testing.md#drawing-and-passes).
+
+### D-38 · Preserve interior strokes and deeply indented loops
+- **When / who:** 2026-11-26 · User, after the replay review of marks 5 and 7.
+- **Decision:** Trim only lead-ins that enclose little area, stay out of the loop interior and travel no farther than the loop perimeter. A distant lead-in needs a tight return to the rim, with tolerance scaled to the loop. Looser oval fits need one simple circuit with curvature spread around the contour. Keep deeply indented loops, hearts and flat-sided D shapes as ink.
+- **Why:** An unrestricted trim can discard part of a struck circle or lose a long line ending in a small loop. Mark 5 has a trimmable tail. Mark 7 has a deep inward bend and stays as ink.
+- **Supersedes:** The permissive lead-in and pointed-loop rules in [D-37](#d-37--tidy-closed-loops-and-keep-the-mouse-with-its-original-target), which amended [D-28](#d-28--forgiving-shape-recognition-and-arrowheads).
+- **Status:** Covered by replay and synthetic tests. Mouse routing and the drawing checks in [Manual testing](manual-testing.md#drawing-and-passes) await a live pass.
+
+### D-39 · Allow oval starts just inside the seam
+- **When / who:** 2026-11-26 · User, after capture-b mark 2 regressed to ink.
+- **Decision:** An oval can start inside and close at a tight seam. The pen-down must be inside the rim by more than half the seam tolerance. The lead-in travels at most half the oriented short side and goes no deeper than 30% of that side. The same 30% applies to dent depth for points within that distance of the seam start.
+- **Why:** Capture-b mark 2 begins beside the seam and bends back toward it at pen-up. The lead-in and the closing bend belong to one oval. The interior exit, crossing, flat-side and distant-dent checks still apply.
+- **Supersedes:** The lead-in and dent rules in [D-38](#d-38--preserve-interior-strokes-and-deeply-indented-loops) for ovals with a short start inside a tight seam.
+- **Status:** Covered by owner capture replays and synthetic tests.
+
+### D-40 · Recognize short hooks at either end of a loop
+- **When / who:** 2026-11-26 · Owner request after Fable's recognizer review.
+- **Decision:** Allow a short hook at either end of a fitted oval or a box with distinct corners and straight sides. A hook deeper than the ordinary seam tolerance must end inside the rim at pen-down or pen-up. It can travel up to half the oriented short side and reach 30% of that side inside the rim. The join must close within 4 pt or 8% of the oriented short side, whichever is larger. Keep the stricter oval fit for these hooks so a heart with a deep cleft, begun or ended inside it, keeps its ink. Known limit: a squat heart with a shallow cleft can still become an oval when the pen starts or ends inside the cleft; no threshold separates it from the owner's inside-started circle (capture-b mark 2), so telling two lobes apart would need its own rule. Ignore a small crossing local to an oval's join only if the remaining circuit is simple. Cap trimmed lead-ins at 40% of a loop perimeter, the same travel budget as the looser fit, so the stem of a letter stays visible.
+- **Why:** Small circles often have a few points of stray ink where the user presses or releases. Capture-b mark 2 starts about 30 pt inside and travels about 93 pt before joining its rim. Capture-1126 mark 6 also needs the interior allowance. Mark 5 has an exterior lead-in, and mark 7 has a hollow that belongs to the drawing.
+- **Supersedes:** The seam, lead-in and interior-start rules in D-37 through D-39. The [Core contract](core.md#shape-recognition-d-25-and-d-28) gives the fit and crossing checks.
+- **Status:** Covered by owner capture replays and synthetic tests. The [drawing checks](manual-testing.md#shapes-arrows-and-heads) await a live pass.
+
+### D-41 · Fit ovals whose ends pass alongside each other
+- **When:** 2026-11-27, after the owner’s open-loop capture.
+- **Decision:** When the ordinary fit leaves ink and the pen ends near where it began, check whether one end runs a short distance alongside the other. If the overlap can be trimmed to an ordinary oval, display that oval and retain the raw samples for replay.
+- **Why:** The two ends of mark 7 in the Nov 27, 03:07 local capture missed by about 20 pt where they passed alongside each other. Connecting pen-down directly to pen-up created a dent that kept the mark freeform.
+- **Status:** Covered by capture replay. The live overlay still needs a hands-on check.
+
+### D-42 · Keep the same oval through a tighter finish or a small pen-down wobble
+- **When:** 2026-11-27, after replaying variations of mark 7 from the 03:07 capture.
+- **Decision:** A tight join can qualify for the offset-end fit when the fit uses the same circuit up to a pen endpoint. When checking whether the starting edge is straight, discount up to 3 pt of backtracking inside the first 2 pt around pen-down.
+- **Why:** Finishing 12 pt closer made the ordinary search find the right join and then skip the oval fit. At half size, a one-point wobble on each axis at pen-down also made the starting edge appear too long for its chord.
+- **Status:** Covered by replay in both drawing directions. The live overlay check is pending.
