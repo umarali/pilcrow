@@ -63,13 +63,13 @@ Outbox/
     ├── strokes.json     optional local gesture data
     ├── debug/
     │   └── voice.json   optional local transcript and timing trace
-    ├── send.command     added for a Terminal send
+    ├── send.command     added for a Review send
     ├── message-for-agent.md
     └── manifest.json    item ID, time, destination, text and saved attachments
 ```
 
 - **Clipboard and HUD.** On Finish the app copies text with absolute image paths and image file URLs. The HUD reports the copy result. If publication fails, the app keeps available files for Copy and Show in Finder from Review, using a temporary recovery folder when possible.
-- **Review.** Open it from the HUD or ¶ menu. It shows the saved crops and words and offers Copy, Claude Code, Codex, Show in Finder and Discard. Terminal sends use the chosen project folder and reuse the capture. A successful handoff means Terminal accepted the command file.
+- **Review.** Open it from the HUD or ¶ menu. It shows the saved crops and words and offers Copy, Claude Code, Codex, Show in Finder and Discard. Claude Code and Codex sends use the chosen project folder and reuse the capture. They open `send.command` with the default app for `.command` files when that is Terminal, iTerm2, Ghostty or Warp, and with Terminal otherwise. A successful handoff means that app accepted the command file.
 - **MCP.** A configured client can fetch any valid published capture from the last 24 hours, regardless of the manifest destination. The server reads safe image attachments and message text through `pilcrow_latest`, `pilcrow_list` and `pilcrow_get`. Diagnostic JSON stays out of the manifest and handoff. The app prunes expired items on launch, after Finish and around secondary sends.
 
 ## Replay a recognizer miss
@@ -86,7 +86,7 @@ Files are named after what they do. These are the entry points:
 - **Session flow:** `PilcrowApp/AppDelegate.swift` owns the menu and starts sessions. `AnnotationSession.swift` runs a session from first stroke to Finish. `Overlay.swift` hosts the canvas and its mouse events, and `Toolbar.swift` shows the pill.
 - **Capture and context:** `Capture.swift` covers ScreenCaptureKit stills and permission probes. `WindowContext.swift` finds the window under the first mark. `MarkTextRecognition.swift` runs Vision OCR.
 - **Voice:** `VoiceNarration.swift` handles the microphone and analyzer segments. `VoiceSegment.swift` reconciles results, and `VoiceTiming.swift` maps them onto the session clock. `PilcrowApp/LiveWordsPanel.swift` draws the caption beside the pill. See the [caption timing tests](../Tests/PilcrowCoreTests/LiveWordsTests.swift) and [offscreen rendering test](../Tests/PilcrowAppTests/LiveWordsViewTests.swift).
-- **Export and delivery:** `Export.swift` and `ExportCaptions.swift` write the PNGs and messages. `OutboxStore.swift` publishes and prunes captures. `FinishHUD.swift` handles the clipboard and receipt, `ApprovalPreview.swift` is Review, and `DeliveryText.swift` builds Terminal send scripts.
+- **Export and delivery:** `Export.swift` and `ExportCaptions.swift` write the PNGs and messages. `OutboxStore.swift` publishes and prunes captures. `FinishHUD.swift` handles the clipboard and receipt, `ApprovalPreview.swift` is Review, and `DeliveryText.swift` builds send scripts and picks the terminal that opens them.
 - **Settings:** `SettingsView.swift`, `SettingsWindow.swift`, `ShortcutSettings.swift`, `PilcrowColour.swift` and `Permissions.swift`.
 - **Core rules:** `Session.swift`, `ShapeRecognizer.swift`, `Aligner.swift`, `FixList.swift`, `MessageBuilder.swift` and `Geometry.swift`. `PilcrowCore/LiveWords.swift` handles caption timing and chooses which instruction to show. See [Where the rules live](#where-the-rules-live).
 - **MCP:** `PilcrowMCP/Server.swift` handles JSON-RPC and file validation. `main.swift` runs the stdio loop.

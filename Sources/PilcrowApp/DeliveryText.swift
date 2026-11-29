@@ -117,6 +117,31 @@ struct ApprovalExport: Sendable {
     }
 }
 
+/// LaunchServices lookups for a Review send, so tests can stand in for NSWorkspace.
+protocol AppLookup {
+    func urlForApplication(toOpen url: URL) -> URL?
+    func urlForApplication(withBundleIdentifier bundleIdentifier: String) -> URL?
+    func bundleIdentifier(ofApplicationAt url: URL) -> String?
+}
+
+/// A Review send opens `send.command` with the app the person opens `.command` files with,
+/// if that app is a terminal known to run them. Anything else, such as an editor, gets Terminal.
+enum SendTerminal {
+    static let terminal = "com.apple.Terminal"
+    /// Each types the quoted script path into a new shell. iTerm2 and Ghostty ask first.
+    /// Warp builds from April to early May 2026 open the script in Warp's editor instead.
+    static let runners: Set<String> = [terminal, "com.googlecode.iterm2", "com.mitchellh.ghostty",
+                                       "dev.warp.Warp-Stable", "dev.warp.Warp-Preview"]
+
+    static func application(for script: URL, in apps: AppLookup) -> URL? {
+        if let handler = apps.urlForApplication(toOpen: script),
+           let identifier = apps.bundleIdentifier(ofApplicationAt: handler), runners.contains(identifier) {
+            return handler
+        }
+        return apps.urlForApplication(withBundleIdentifier: terminal)
+    }
+}
+
 /// Resolve once for Preview so discovery and the generated script use the same shell.
 enum LoginShell {
     static func allowed(_ candidate: String) -> String {
