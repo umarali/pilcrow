@@ -141,10 +141,12 @@ final class FinishHUD: NSObject {
     private var hideAt = ContinuousClock.now
     private var dismissed = false
     private let text: ReceiptText
+    private let colour: PilcrowColour
 
-    init(capture: FinishedCapture, copied: Bool, saveFailed: Bool, review: @escaping () -> Void,
-         didDismiss: @escaping () -> Void) {
+    init(capture: FinishedCapture, copied: Bool, saveFailed: Bool, colour: PilcrowColour,
+         review: @escaping () -> Void, didDismiss: @escaping () -> Void) {
         self.capture = capture
+        self.colour = colour
         self.text = ReceiptText(marks: capture.approval.marks.count, copied: copied, saveFailed: saveFailed)
         self.review = review
         self.didDismiss = didDismiss
@@ -213,20 +215,24 @@ final class FinishHUD: NSObject {
         image.layer?.cornerRadius = 4
         image.layer?.masksToBounds = true
         tile.addSubview(image)
-        if count > 0 {
-            let badge = NSTextField(labelWithString: "\(count)")
-            badge.font = .monospacedDigitSystemFont(ofSize: 9, weight: .semibold)
-            badge.alignment = .center
-            badge.textColor = .white
-            badge.drawsBackground = true
-            badge.backgroundColor = .systemRed
-            badge.wantsLayer = true
-            badge.layer?.cornerRadius = 7
-            badge.layer?.masksToBounds = true
-            badge.frame = NSRect(x: 21, y: 0, width: 19, height: 14)
-            tile.addSubview(badge)
-        }
+        if let badge = Self.countBadge(count, colour: colour) { tile.addSubview(badge) }
         return tile
+    }
+
+    /// The mark count in the same fill and numeral colour as the badges on the thumbnail.
+    static func countBadge(_ count: Int, colour: PilcrowColour) -> NSTextField? {
+        guard count > 0 else { return nil }
+        let badge = NSTextField(labelWithString: "\(count)")
+        badge.font = .monospacedDigitSystemFont(ofSize: 9, weight: .bold)
+        badge.alignment = .center
+        badge.textColor = NSColor(cgColor: colour.badgeText)
+        badge.drawsBackground = true
+        badge.backgroundColor = NSColor(cgColor: colour.ink)
+        badge.wantsLayer = true
+        badge.layer?.cornerRadius = 7
+        badge.layer?.masksToBounds = true
+        badge.frame = NSRect(x: 21, y: 0, width: 19, height: 14)
+        return badge
     }
 
     func show() {

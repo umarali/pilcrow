@@ -41,11 +41,14 @@ enum MarkRenderer {
             let candidates = badgeCandidates(mark, placement: placement, bounds: bounds,
                                              requestedHeight: height, scale: pixelsPerPoint)
             guard let first = candidates.first else { continue }
-            let ownHead = placement.arrowhead.map { $0.bounds.insetBy(dx: -6 * pixelsPerPoint, dy: -6 * pixelsPerPoint) }
+            let ownHead = placement.arrowhead?.bounds
+            let paddedOwnHead = ownHead.map { $0.insetBy(dx: -6 * pixelsPerPoint, dy: -6 * pixelsPerPoint) }
             let gap = 2 * pixelsPerPoint
             let badge = candidates.first { candidate in
                 let padded = candidate.insetBy(dx: -gap, dy: -gap)
-                return !heads.contains { $0 != ownHead && $0.intersects(padded) } && !placed.contains { $0.1.intersects(padded) }
+                // A badge may sit right beside its own head, as long as it stays off it.
+                return !(ownHead?.intersects(candidate) ?? false)
+                    && !heads.contains { $0 != paddedOwnHead && $0.intersects(padded) } && !placed.contains { $0.1.intersects(padded) }
             } ?? first
             placed.append((mark.id, badge))
         }
@@ -276,16 +279,19 @@ enum MarkRenderer {
         }
         if let arrowhead = placement.arrowhead, let anchor = placement.anchors.first {
             let gap = MarkBadgeGeometry.arrowGap * scale
-            guard case .arrow(_, _?) = mark.shape else {
-                return arrowBadges(beyond: arrowhead, width: width, height: height, gap: gap, in: bounds)
-            }
-            // An arrow with a target is numbered away from it: mid-shaft when the start also sits on a mark, else at the tail.
+            // Away from the head: mid-shaft when the start sits on a mark, else at the tail.
             let tail = Arrowhead(tip: anchor,
                                  direction: CGVector(dx: -arrowhead.direction.dx, dy: -arrowhead.direction.dy),
                                  bounds: CGRect(origin: anchor, size: .zero)
                                      .insetBy(dx: -inkWidth * scale / 2, dy: -inkWidth * scale / 2))
             let middle = placement.shaftMiddle.map { arrowBadges(beyond: $0, width: width, height: height, gap: gap, in: bounds) }
-            return (middle.map { Array($0.dropLast()) } ?? []) + arrowBadges(beyond: tail, width: width, height: height, gap: gap, in: bounds)
+            let away = (middle.map { Array($0.dropLast()) } ?? []) + arrowBadges(beyond: tail, width: width, height: height, gap: gap, in: bounds)
+            // An arrow with a target is numbered away from it. One without tries beside the head first;
+            // in a frame corner every spot there can be blocked.
+            guard case .arrow(_, _?) = mark.shape else {
+                return arrowBadges(beyond: arrowhead, width: width, height: height, gap: gap, in: bounds) + away
+            }
+            return away
         }
         return placement.anchors.map { anchor in
             let x = max(bounds.minX, min(anchor.x - width / 2, bounds.maxX - width))
