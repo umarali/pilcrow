@@ -38,8 +38,10 @@ actor ExportStore {
         close(descriptor)
     }
 
-    /// Recovery exports survive new sessions and Quit. Only explicit Discard removes them.
+    /// Recovery exports survive new sessions and Quit. Discard, Clear and 24-hour retention remove them.
     func retain(_ folder: URL) { retained.insert(folder) }
+
+    func holds(_ folder: URL) -> Bool { folders[folder] != nil }
 
     func beginDiscard(_ folder: URL) throws {
         guard folders[folder] != nil else { throw DeliveryFailure("Couldn’t discard capture") }
@@ -75,18 +77,46 @@ actor ExportStore {
         return recovered
     }
 
-    func removeStale() {
+    /// Recovery copies expire after 24 hours, like outbox captures: launch and the hourly pass
+    /// remove expired ones and Clear removes them all. The copy Review holds stays, and so does
+    /// any folder another running Pilcrow has locked. Returns false when a removal failed.
+    @discardableResult
+    func removeStale(now: Date = Date(), clearAll: Bool = false, keeping held: URL? = nil) -> Bool {
+        var removedAll = true
+        for folder in Array(folders.keys) where folder != held && (clearAll || isExpired(staged[folder] ?? folder, now: now)) {
+            discard(folder)
+            if folders[folder] != nil { removedAll = false }
+        }
         guard let candidates = try? files.contentsOfDirectory(at: temporary, includingPropertiesForKeys: nil) else {
             log.error("Could not list the temporary export directory")
-            return
+            return false
         }
         for folder in candidates {
-            let name = folder.lastPathComponent
-            guard name.hasPrefix("pilcrow-"), let uuid = UUID(uuidString: String(name.dropFirst("pilcrow-".count))),
-                  name == "pilcrow-" + uuid.uuidString, let descriptor = lockOwnedDirectory(folder) else { continue }
-            _ = remove(folder, lockedBy: descriptor)
+            // Our own folders are locked, so only other runs' folders get this far.
+            guard let expires = Self.expires(folder.lastPathComponent),
+                  !expires || clearAll || isExpired(folder, now: now),
+                  let descriptor = lockOwnedDirectory(folder) else { continue }
+            if !remove(folder, lockedBy: descriptor) { removedAll = false }
             close(descriptor)
         }
+        return removedAll
+    }
+
+    /// Recovery copies expire. Older temporary exports and interrupted discards go at once.
+    private static func expires(_ name: String) -> Bool? {
+        for (prefix, expires) in [("pilcrow-recovery-", true), (".discarded-pilcrow-recovery-", false), ("pilcrow-", false)] {
+            if name.hasPrefix(prefix), let uuid = UUID(uuidString: String(name.dropFirst(prefix.count))),
+               name == prefix + uuid.uuidString { return expires }
+        }
+        return nil
+    }
+
+    private func isExpired(_ folder: URL, now: Date) -> Bool {
+        var info = stat()
+        guard lstat(folder.path, &info) == 0 else { return false }
+        let created = Date(timeIntervalSince1970: Double(info.st_birthtimespec.tv_sec)
+            + Double(info.st_birthtimespec.tv_nsec) / 1_000_000_000)
+        return now.timeIntervalSince(created) > DeliveryText.retention
     }
 
     private func lockOwnedDirectory(_ folder: URL) -> Int32? {
@@ -131,7 +161,6 @@ enum Export {
         let attachments: [String]
         let imageData: [String: Data]
         let thumbnails: [String: CGImage]
-        let messageWritten: Bool
         let failedFiles: [String]
     }
 
@@ -237,10 +266,6 @@ enum Export {
             }
         }
 
-        let messageName = "message.md"
-        writeFile(messageName) { url in
-            try Data(message.text.utf8).write(to: url, options: .atomic)
-        }
         // Calibration is optional and never contributes to user-visible failures.
         do {
             let data = try strokeData(session: session)
@@ -257,8 +282,7 @@ enum Export {
             log.error("Skipped local voice recording: encoding, size limit or write failure")
         }
         return Result(attachments: message.attachments.filter { written.contains($0) },
-                      imageData: imageData, thumbnails: thumbnails,
-                      messageWritten: written.contains(messageName), failedFiles: failures)
+                      imageData: imageData, thumbnails: thumbnails, failedFiles: failures)
     }
 
     /// Optional context follows only successful image attachments into the v1 manifest.

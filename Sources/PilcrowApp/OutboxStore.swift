@@ -7,6 +7,24 @@ struct DeliveryFailure: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
+/// Retention also runs every hour while Pilcrow stays open, besides launch, Finish and Send.
+/// The stores are actors, so the disk work stays off the main thread.
+enum Retention {
+    static let interval: Duration = .seconds(60 * 60)
+
+    /// The first pass comes one interval after the call; launch runs its own.
+    static func repeating(every interval: Duration = Retention.interval,
+                          _ pass: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        Task { @MainActor in
+            while true {
+                do { try await Task.sleep(for: interval) } catch { return }
+                guard !Task.isCancelled else { return }
+                await pass()
+            }
+        }
+    }
+}
+
 /// Only the App calls this store. An injectable root also allows disposable
 /// filesystem probes without touching Application Support.
 actor OutboxStore {
@@ -153,10 +171,17 @@ actor OutboxStore {
         try files.removeItem(at: item)
     }
 
-    /// Retention is best effort on Send. Explicit Clear still reports prune errors.
-    func pruneBeforeSend(now: Date = Date()) -> Bool {
-        do { try prune(now: now); return true }
+    /// Retention is best effort on launch, Finish, Send and the hourly pass. Explicit Clear
+    /// still reports prune errors. `keeping` is the capture Review has open, kept even past 24 hours.
+    func pruneBeforeSend(now: Date = Date(), keeping held: UUID? = nil) -> Bool {
+        do { try prune(now: now, keeping: held); return true }
         catch { return false }
+    }
+
+    /// Metadata only, so the app can forget a last capture that retention removed.
+    func holds(_ id: UUID) -> Bool {
+        var info = stat()
+        return lstat(folder(for: id).path, &info) == 0
     }
 
     /// The Settings footer reads metadata only, with the same ownership/name policy as Clear.
@@ -176,7 +201,7 @@ actor OutboxStore {
         }
     }
 
-    func prune(now: Date = Date(), clearAll: Bool = false) throws {
+    func prune(now: Date = Date(), clearAll: Bool = false, keeping held: UUID? = nil) throws {
         // An absent outbox is normal on first launch. Do not create it until Finish.
         var rootInfo = stat()
         if lstat(root.path, &rootInfo) != 0 {
@@ -188,7 +213,7 @@ actor OutboxStore {
         defer { close(rootDescriptor) }
         let candidates = try files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
         var failed = false
-        for item in candidates {
+        for item in candidates where item.lastPathComponent != held?.uuidString {
             var info = stat()
             guard lstat(item.path, &info) == 0 else { continue }
             let candidate = DeliveryText.RetentionCandidate(

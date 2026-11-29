@@ -39,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var preview: ApprovalPreview?
     private var hud: FinishHUD?
     private var finishedCapture: FinishedCapture?
+    private var retention: Task<Void, Never>?
     private var clearingSent = false
     private var quitting = false
     private var deliveryBusy: Bool { finishedCapture?.isSending == true || preview?.isSending == true }
@@ -56,6 +57,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             await exports.removeStale()
             if !(await outbox.pruneBeforeSend()) { showResult("Couldn’t remove expired captures") }
         }
+        retention = Retention.repeating { [weak self] in await self?.removeExpiredCaptures() }
         displayLayout = snapshotDisplays()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         let menu = makeStatusMenu()
@@ -304,6 +306,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// The hourly pass. A capture Review has open stays until Review closes.
+    private func removeExpiredCaptures() async {
+        let held = preview?.capture
+        let last = finishedCapture
+        let lastWasStored = await last?.isStored() == true
+        if !(await outbox.pruneBeforeSend(keeping: held?.approval.id)) {
+            stateLog.error("Outbox retention: failed on the hourly pass")
+        }
+        await exports.removeStale(keeping: held?.approval.folder)
+        // Forget a last capture this pass removed, so Review never opens without its files.
+        guard let last, lastWasStored, !(await last.isStored()),
+              finishedCapture === last, preview?.capture !== last else { return }
+        finishedCapture = nil
+    }
+
     private func showHUD(_ capture: FinishedCapture, copied: Bool, saveFailed: Bool, successNotice: UUID?) {
         hud?.dismiss()
         let hud = FinishHUD(capture: capture, copied: copied, saveFailed: saveFailed,
@@ -378,6 +395,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         quitting = true
         start.isEnabled = false
         session?.stopVoice()
+        retention?.cancel()
         Task {
             hud?.dismiss()
             await exports.keepOnly(nil)
@@ -419,7 +437,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Task {
             defer { clearingSent = false; settings?.refreshCaptures() }
             do {
+                // Review is closed, so no recovery copy is held either.
+                let recoveryCleared = await exports.removeStale(clearAll: true)
                 try await outbox.prune(clearAll: true)
+                guard recoveryCleared else { throw DeliveryFailure("Couldn’t clear some recent captures") }
                 finishedCapture = nil
                 showResult("Cleared recent captures")
             } catch { showResult("Couldn’t clear some recent captures") }

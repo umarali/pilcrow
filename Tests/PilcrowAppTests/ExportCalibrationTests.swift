@@ -24,7 +24,6 @@ final class ExportCalibrationTests: XCTestCase {
             let session = try Session(strokes: [stroke, deleted], frames: [frame])
             let message = MessageBuilder.build(session: session)
             let result = Export.write(session: session, message: message, originals: [:], to: folder)
-            XCTAssertTrue(result.messageWritten)
             XCTAssertTrue(result.failedFiles.isEmpty)
             XCTAssertFalse(result.attachments.contains("strokes.json"))
             XCTAssertNil(result.imageData["strokes.json"])
@@ -174,8 +173,6 @@ final class ExportCalibrationTests: XCTestCase {
             let pin = try session.beginStroke(at: 0, frame: frame.id, firstPoint: NormalizedPoint(x: 0.2, y: 0.3))
             session.endStroke(id: pin, at: 0.5)
             let message = MessageBuilder.build(session: session)
-            let result = Export.write(session: session, message: message, originals: [:], to: parent)
-            XCTAssertTrue(result.messageWritten)
             let approval = ApprovalExport(id: UUID(), folder: source, text: message.text, attachments: [],
                                           imageData: [], marks: [], spokenSummary: "", hudAnchor: .zero,
                                           finishStartedAt: 0)
@@ -193,8 +190,7 @@ final class ExportCalibrationTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: item.appendingPathComponent("strokes.json")), bytes)
             XCTAssertEqual(try Data(contentsOf: item.appendingPathComponent("debug/voice.json")), voice)
             let agentMessage = try String(contentsOf: item.appendingPathComponent("message-for-agent.md"), encoding: .utf8)
-            let exportedMessage = try String(contentsOf: parent.appendingPathComponent("message.md"), encoding: .utf8)
-            XCTAssertEqual(agentMessage, exportedMessage)
+            XCTAssertEqual(agentMessage, message.text)
             XCTAssertTrue(agentMessage.contains("- [1] (point) → mark-1.png"))
             let manifest = try OutboxManifest.decoder().decode(OutboxManifest.self,
                 from: Data(contentsOf: item.appendingPathComponent("manifest.json")))
@@ -231,7 +227,6 @@ final class ExportCalibrationTests: XCTestCase {
             let session = Session()
             let result = Export.write(session: session, message: MessageBuilder.build(session: session),
                                       originals: [:], to: folder)
-            XCTAssertTrue(result.messageWritten)
             XCTAssertTrue(result.failedFiles.isEmpty)
         }
     }
@@ -299,7 +294,6 @@ final class ExportCalibrationTests: XCTestCase {
             XCTAssertThrowsError(try Export.strokeData(session: session))
             let result = Export.write(session: session, message: MessageBuilder.build(session: session),
                                       originals: [:], to: parent)
-            XCTAssertTrue(result.messageWritten)
             XCTAssertTrue(result.failedFiles.isEmpty)
             XCTAssertFalse(FileManager.default.fileExists(atPath: parent.appendingPathComponent("strokes.json").path))
 

@@ -480,8 +480,7 @@ final class AnnotationSession {
 
         let count = result.attachments.count
         await exports.keepOnly(folder)
-        var summary = count == 0 ? "Exported message" : "Exported \(count) " + (count == 1 ? "PNG" : "PNGs")
-        if count > 0, result.messageWritten { summary += " and message" }
+        let summary = count == 0 ? "Exported message" : "Exported \(count) " + (count == 1 ? "PNG" : "PNGs")
         stateLog.notice("\(summary, privacy: .public)\(notes, privacy: .public)")
         let missingFiles = message.attachments.filter { !result.attachments.contains($0) }
         let text = DeliveryText.approved(coreText: enriched.text, failedImages: missingFiles)

@@ -93,7 +93,7 @@ The allocation counter is the maximum of 1, the supplied or decoded counter, and
 
 `ShapeRecognizer.version` is `"d28-forgiving-v10"`. Bump it when recognition rules change.
 
-`Export.write` best-effort writes local `strokes.json` beside `message.md`, including when images are unavailable. `StrokeRecording` in Core writes schema version 3:
+`Export.write` best-effort writes local `strokes.json` beside the images, including when images are unavailable. `StrokeRecording` in Core writes schema version 3:
 
 | Field | Meaning |
 | --- | --- |
@@ -148,7 +148,7 @@ There is no trailing newline. Empty sections omit the blank separator. `destinat
 
 App export renders `FixList.build(session:)` items' cleaned `words` and shared `kindLabel` into the PNGs. It never substitutes the raw paragraph. A crop with words gets a white strip; a frame panel gets one row for each mark on that frame with words, in mark order, when the panel fits. Empty words add no panel. Body text is 16 px Helvetica, #1d1d1f, at a 22 px line height; kind labels and truncation notes are grey. The overlay's numbered badge renderer also draws the caption badges, at the screenshot's exported badge height and at least 24 px tall. A one-pixel divider separates screenshot and panel. Captioned output retains an RGB source colour profile where available.
 
-Final dimensions include the caption and must fit the same 1,600 px long edge and 1,560,000 pixel caps. Export tries descending screenshot scales with fixed font and badge sizes, preserving source crop rectangles and aspect ratios. A crop strip has at most eight text lines, including any truncation note. A frame panel takes at most 40% of final height, dividing its line budget among rows. If the panel cannot fit, Pilcrow writes the annotated frame without it and keeps the individual crop captions. Truncated lines end with “…” and “(full words in the message)”. Full text stays in `message.md`, the clipboard message and manifest; `message-for-agent.md` adds only a short caption hint. Wordless images keep the existing export path. HUD/Review thumbnails derive from the final captioned crop.
+Final dimensions include the caption and must fit the same 1,600 px long edge and 1,560,000 pixel caps. Export tries descending screenshot scales with fixed font and badge sizes, preserving source crop rectangles and aspect ratios. A crop strip has at most eight text lines, including any truncation note. A frame panel takes at most 40% of final height, dividing its line budget among rows. If the panel cannot fit, Pilcrow writes the annotated frame without it and keeps the individual crop captions. Truncated lines end with “…” and “(full words in the message)”. Full text stays in the clipboard message and manifest; `message-for-agent.md` holds the same text plus a short caption hint. Wordless images keep the existing export path. HUD/Review thumbnails derive from the final captioned crop.
 
 ## Per-mark fix list
 
