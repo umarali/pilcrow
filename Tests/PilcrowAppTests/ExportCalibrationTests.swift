@@ -31,7 +31,7 @@ final class ExportCalibrationTests: XCTestCase {
             let data = try Data(contentsOf: folder.appendingPathComponent("strokes.json"))
             XCTAssertLessThan(data.count, Export.strokeDataLimit)
             let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-            XCTAssertEqual(object["version"] as? Int, 3)
+            XCTAssertEqual(object["version"] as? Int, 4)
             XCTAssertEqual(object["recognizerVersion"] as? String, ShapeRecognizer.version)
             let records = try XCTUnwrap(object["strokes"] as? [[String: Any]])
             XCTAssertEqual(records.count, 1)
@@ -52,6 +52,7 @@ final class ExportCalibrationTests: XCTestCase {
             XCTAssertEqual(samples.count, 5000)
             XCTAssertEqual(samples.first, ["x": 0, "y": points[0].y * 500])
             XCTAssertEqual(samples.last, ["x": 800, "y": points[0].y * 500])
+            XCTAssertEqual(record["badgeAnchor"] as? [String: Double], ["x": 0, "y": points[0].y * 500])
             for (index, sample) in samples.enumerated() {
                 let source = Int((Double(index) * 5000 / 4999).rounded())
                 XCTAssertEqual(try XCTUnwrap(sample["x"]), points[source].x * 800)

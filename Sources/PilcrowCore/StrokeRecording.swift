@@ -1,13 +1,14 @@
 import Foundation
 
 /// Local calibration evidence. Version 3 preserves frame points and records reversed shafts.
+/// Version 4 adds badge anchors.
 public struct StrokeRecording: Codable, Sendable {
     public let version: Int
     public let recognizerVersion: String
     public let strokes: [Record]
 
     public init(strokes: [Record]) {
-        version = 3
+        version = 4
         recognizerVersion = ShapeRecognizer.version
         self.strokes = strokes
     }
@@ -22,6 +23,8 @@ public struct StrokeRecording: Codable, Sendable {
         public let shape: MarkShape?
         /// Original samples in top-left frame points. No rounding or smoothing.
         public let points: [Point]
+        /// The badge anchor in frame points. Older recordings omit it and anchor at the first sample.
+        public let badgeAnchor: Point?
         public let originalPointCount: Int
         public let decimated: Bool
         public let resampleMethod: String
@@ -49,6 +52,8 @@ public struct StrokeRecording: Codable, Sendable {
                 let point = stroke.points[source]
                 return Point(x: point.x * frame.boundsInPoints.width, y: point.y * frame.boundsInPoints.height)
             }
+            badgeAnchor = Point(x: stroke.badgeAnchor.x * frame.boundsInPoints.width,
+                                y: stroke.badgeAnchor.y * frame.boundsInPoints.height)
             downTime = stroke.downTime
             upTime = stroke.upTime
             absorbedInto = stroke.absorbedInto
@@ -64,11 +69,29 @@ public struct StrokeRecording: Codable, Sendable {
             }
         }
 
-        /// Uses current rules. Pass the marks that preceded this stroke at pen-up
-        /// for arrow context. Decimated records cannot promise an exact replay.
+        /// Uses current rules. For arrow context, pass the earlier records' strokes or the marks
+        /// that preceded this stroke at pen-up. Decimated records cannot promise an exact replay.
         public func replay(existingMarks: [Stroke] = []) -> MarkShape {
             ShapeRecognizer.classify(framePoints: points, frameSize: frameSize,
                                      existingMarks: existingMarks.filter { $0.frameID == frameID }).shape
+        }
+
+        /// The recorded mark as a stroke, for replay context or for drawing through `Session`.
+        /// Its points and badge anchor multiply back to the recorded frame points.
+        public var stroke: Stroke {
+            func fraction(_ point: Point) -> NormalizedPoint {
+                NormalizedPoint(x: point.x / frameSize.width, y: point.y / frameSize.height)
+            }
+            var stroke = Stroke(id: id, frameID: frameID, downTime: downTime, upTime: upTime,
+                                points: points.map(fraction),
+                                badgeAnchor: fraction(badgeAnchor ?? points.first ?? .zero), shape: shape)
+            stroke.absorbedInto = absorbedInto
+            stroke.shaftReversed = shaftReversed
+            // A same-stroke head starts after the sample at the rendered tip.
+            if shaftReversed != true, let shaftEnd, let tip = points.dropFirst().firstIndex(of: shaftEnd) {
+                stroke.shaftPointCount = tip + 1
+            }
+            return stroke
         }
 
         // Keep the displayScale field explicit, even when capture was unavailable.
@@ -80,6 +103,7 @@ public struct StrokeRecording: Codable, Sendable {
             try values.encode(displayScale, forKey: .displayScale)
             try values.encodeIfPresent(shape, forKey: .shape)
             try values.encode(points, forKey: .points)
+            try values.encodeIfPresent(badgeAnchor, forKey: .badgeAnchor)
             try values.encode(originalPointCount, forKey: .originalPointCount)
             try values.encode(decimated, forKey: .decimated)
             try values.encode(resampleMethod, forKey: .resampleMethod)
