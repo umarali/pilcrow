@@ -70,9 +70,10 @@ final class FinishedCapture {
         // Review holds this capture, so retention keeps it.
         let retentionFailed = !(await outbox.pruneBeforeSend())
         do {
-            if !published {
-                _ = try await outbox.create(approval, imageData: approval.imageData,
-                    destination: .clipboard, project: nil, shellPath: shellPath)
+            // A recovery copy checks again on each send: another Pilcrow may have cleared the
+            // copy it published.
+            if !published || approval.folder != outbox.folder(for: approval.id) {
+                try await outbox.publish(approval, shellPath: shellPath)
                 // Keep recovery paths valid for the text already on the clipboard.
                 published = true
             }

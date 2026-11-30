@@ -304,7 +304,7 @@ final class ReviewAndClearTests: XCTestCase {
         }
     }
 
-    // MARK: Recovery copies: Discard and unreadable items
+    // MARK: Recovery copies: Discard, unreadable items and a peer's Clear
 
     /// A recovery copy whose frame exists only in the recovery folder, not yet published.
     @MainActor
@@ -390,6 +390,37 @@ final class ReviewAndClearTests: XCTestCase {
         let held = await capture.hold()
         XCTAssertNotEqual(held, .busy)
         XCTAssertNotEqual(held, .held)
+    }
+
+    /// Another Pilcrow clears the published copy after Review let go. Review opens again on the
+    /// recovery copy and Send publishes it again, still dated from Finish.
+    @MainActor
+    func testRecoverySendRepublishesAfterAnotherPilcrowClearsTheOutbox() async throws {
+        let store = OutboxStore(root: root), other = OutboxStore(root: root)
+        let exports = ExportStore(temporary: scratch)
+        let finishedAt = Date().addingTimeInterval(-2 * 60 * 60)
+        let capture = try await recoveryCopy(store: store, exports: exports, finishedAt: finishedAt)
+        let item = store.folder(for: capture.approval.id)
+        var held = await capture.hold()
+        XCTAssertEqual(held, .held)
+        _ = try await capture.send(to: .clipboard, project: nil)
+        XCTAssertTrue(exists(item.appendingPathComponent("manifest.json")))
+        await capture.release()
+        _ = await other.prune(clearAll: true)
+        XCTAssertFalse(exists(item))
+
+        held = await capture.hold()
+        XCTAssertEqual(held, .held)
+        _ = try await capture.send(to: .clipboard, project: nil)
+        let manifest = try OutboxManifest.decoder().decode(OutboxManifest.self,
+            from: Data(contentsOf: item.appendingPathComponent("manifest.json")))
+        XCTAssertEqual(manifest.createdAt.timeIntervalSince1970, finishedAt.timeIntervalSince1970, accuracy: 1)
+        let created = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: item.path)[.creationDate] as? Date)
+        XCTAssertEqual(created.timeIntervalSince1970, finishedAt.timeIntervalSince1970, accuracy: 1,
+                       "The republished folder ages from Finish")
+        XCTAssertEqual(lockState(item), "busy", "Review's hold covers the republished folder")
+        await capture.release()
+        XCTAssertEqual(lockState(item), "free")
     }
 
     // MARK: Send hands off after an off-main lookup

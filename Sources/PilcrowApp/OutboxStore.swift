@@ -238,6 +238,17 @@ actor OutboxStore {
         return item
     }
 
+    /// Publish a capture for an explicit send unless its outbox item is already published.
+    /// Another Pilcrow's Clear can remove a recovery copy's published item once Review lets go;
+    /// the next send publishes it again from the recovery copy, still dated from Finish. An item
+    /// Review holds is locked, so it is still there.
+    func publish(_ approval: ApprovalExport, shellPath: String) throws {
+        var info = stat()
+        if held[approval.id]?.descriptor != nil
+            || lstat(folder(for: approval.id).appendingPathComponent("manifest.json").path, &info) == 0 { return }
+        _ = try create(approval, imageData: approval.imageData, destination: .clipboard, project: nil, shellPath: shellPath)
+    }
+
     /// Reuse the clipboard item for an explicit terminal send.
     func route(_ approval: ApprovalExport, destination: Destination, project: URL?, shellPath: String) throws -> URL {
         try validateParents()
