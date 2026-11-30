@@ -294,7 +294,8 @@ final class ReviewAndClearTests: XCTestCase {
             delegate.finishedCapture = capture
             gate.armed = true
             let opening = try XCTUnwrap(delegate.review(capture))
-            await Task.detached { gate.waitUntilPaused() }.value
+            let paused = await Task.detached { gate.waitUntilPaused() }.value
+            XCTAssertTrue(paused, "\(supersede): Review takes its hold through the store")
             if supersede == "start" { delegate.checkingStart = true } else { delegate.finishedCapture = nil }
             gate.proceed.signal()
             await opening.value
@@ -309,7 +310,8 @@ final class ReviewAndClearTests: XCTestCase {
     @MainActor
     func testSendResolvesTheTerminalOffMainThenHandsOff() async throws {
         let store = OutboxStore(root: root)
-        let ghostty = URL(fileURLWithPath: "/Applications/Ghostty.app")
+        // A path that doesn't exist, so even a handoff that bypassed the fake can't launch anything.
+        let ghostty = scratch.appendingPathComponent("Missing/Ghostty.app", isDirectory: true)
         let lookup = RecordingApps(handler: ghostty)
         final class Handoffs { var opened: [(URL, URL)] = [] }
         let handoffs = Handoffs()
@@ -354,7 +356,7 @@ private final class Gate: @unchecked Sendable {
         set { lock.withLock { _armed = newValue } }
     }
     /// Blocks a background thread, never the main one.
-    func waitUntilPaused() { reached.wait() }
+    func waitUntilPaused() -> Bool { reached.wait(timeout: .now() + 5) == .success }
     func pause() {
         guard lock.withLock({ defer { _armed = false }; return _armed }) else { return }
         reached.signal()
