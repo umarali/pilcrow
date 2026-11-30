@@ -247,7 +247,7 @@ final class AnnotationSession {
                 return
             }
             let capturePass = needsNewPass ? pass + 1 : pass
-            pendingCaptures[frame.id] = CaptureTask(frame: frame, scale: geometry.scale) { [weak self] result in
+            pendingCaptures[frame.id] = CaptureTask(frame: frame, scale: geometry.scale, caption: liveWordsPanel) { [weak self] result in
                 self?.receiveCapture(result, for: frame.id, display: display, pass: capturePass)
             }
         }

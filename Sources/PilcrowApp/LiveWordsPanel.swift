@@ -2,9 +2,10 @@ import AppKit
 import CoreText
 import PilcrowCore
 
-final class LiveWordsPanel: OverlayPanel {
+final class LiveWordsPanel: OverlayPanel, CaptionHolding {
     private static let gap: CGFloat = 8
     private let caption: LiveWordsView
+    private var holds = 0
     private var hiding = false
     private var visibilityRevision = 0
 
@@ -27,6 +28,7 @@ final class LiveWordsPanel: OverlayPanel {
         case .hidden(let immediately):
             hide(immediately: immediately)
         case .showing(let content):
+            guard holds == 0 else { return }
             let target = frame(beside: pill, width: caption.setContent(content))
             if frame != target { setFrame(target, display: isVisible) }
             guard !isVisible || hiding else { return }
@@ -46,6 +48,13 @@ final class LiveWordsPanel: OverlayPanel {
                 }
             }
         }
+    }
+
+    /// A still that can't leave the caption out keeps it hidden until the still is done.
+    func holdHidden() -> () -> Void {
+        holds += 1
+        hide(immediately: true)
+        return { [weak self] in self?.holds -= 1 }
     }
 
     func hide(immediately: Bool) {
