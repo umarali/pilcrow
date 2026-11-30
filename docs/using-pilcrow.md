@@ -89,5 +89,6 @@ Esc or ⌘W closes Review and hides Pilcrow. Review only holds the last capture 
 
 - **Pilcrow asks for Screen Recording after every rebuild.** The build is signed ad hoc. Sign it with a stable identity, as described in [Building](building.md#local-signing).
 - **Settings still says Screen Recording is off after you turned it on.** macOS sometimes applies the change only after a restart. Use the reopen option Pilcrow offers.
+- **Pilcrow isn't in System Settings' Screen Recording list.** This happens after the permission is reset or Pilcrow is removed from the list. Click **Open Settings ↗** in Pilcrow's Settings. Pilcrow asks macOS again, which adds it back.
 - **Your shape wasn't tidied.** That is deliberate when Pilcrow isn't sure. If you think it should have been, add the capture's `strokes.json` to [#3](https://github.com/umarali/pilcrow/issues/3). It holds only stroke points and timing.
 - **Words went to the wrong mark.** Draw as you say the key word, or say the sentence just before you draw. To help tune the timing, add `debug/voice.json` to [#4](https://github.com/umarali/pilcrow/issues/4). It contains your recognized words, so reproduce the problem with words you're happy to share.

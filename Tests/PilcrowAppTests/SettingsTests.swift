@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import SwiftUI
 import XCTest
 @testable import PilcrowApp
 
@@ -110,6 +111,72 @@ final class SettingsTests: XCTestCase {
             XCTAssertEqual(process.terminationStatus, 0)
             XCTAssertEqual(String(decoding: data, as: UTF8.self), bundle.appendingPathComponent("Contents/MacOS/pilcrow-mcp").path)
         }
+    }
+
+    /// Permission cards, a reopen hint and a voice note make Settings as tall as it gets.
+    @MainActor
+    private func tallSettings() -> NSHostingView<SettingsStoryView> {
+        let model = SettingsPresentation()
+        model.updateAccess(screenRecording: false, microphone: .denied, canStart: true,
+                           voiceStatus: "Microphone access denied", voiceAction: "Open System Settings…", voiceActionEnabled: true)
+        model.reopenMessage = "Already turned it on?"
+        return NSHostingView(rootView: SettingsStoryView(model: model))
+    }
+
+    private func scrollView(in view: NSView) -> NSScrollView? {
+        view.subviews.lazy.compactMap { $0 as? NSScrollView ?? self.scrollView(in: $0) }.first
+    }
+
+    /// Same style as the real window, with a transparent title bar over full-size content. It is never shown.
+    @MainActor
+    func testSettingsScrollsOnlyWhenTheWindowIsShorterThanItsContent() throws {
+        _ = NSApplication.shared
+        let view = tallSettings()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 480),
+                              styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: true)
+        window.titlebarAppearsTransparent = true
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        defer { window.contentView = nil }
+        let fitting = ceil(view.fittingSize.height)
+        window.setContentSize(NSSize(width: 440, height: fitting))
+        view.layoutSubtreeIfNeeded()
+        XCTAssertNil(scrollView(in: view), "Nothing changes when Settings fits")
+
+        window.setContentSize(NSSize(width: 440, height: fitting - 200))
+        view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(view.frame.height, fitting - 200, "Nothing grows the window back past the screen")
+        XCTAssertEqual(ceil(view.fittingSize.height), fitting, "The window still learns the full height")
+        let scroll = try XCTUnwrap(scrollView(in: view), "Show and Clear stay reachable on a short display")
+        let document = try XCTUnwrap(scroll.documentView)
+        XCTAssertEqual(document.frame.height + scroll.contentInsets.top, fitting, accuracy: 1, "All of Settings scrolls")
+        XCTAssertEqual(scroll.contentView.bounds.minY, -scroll.contentInsets.top, "Settings opens at the top")
+        XCTAssertGreaterThan(document.frame.maxY, scroll.contentView.bounds.maxY + 150)
+
+        window.setContentSize(NSSize(width: 440, height: fitting))
+        view.layoutSubtreeIfNeeded()
+        XCTAssertNil(scrollView(in: view))
+    }
+
+    func testSettingsFrameKeepsItsTopAndStaysInsideTheVisibleFrame() {
+        let visible = NSRect(x: 0, y: 40, width: 1440, height: 800)
+        let size = NSSize(width: 440, height: 600)
+        // Room below: the top edge stays put while the content changes height.
+        XCTAssertEqual(SettingsWindow.frame(fitting: size, current: NSRect(x: 500, y: 300, width: 440, height: 480), visible: visible),
+                       NSRect(x: 500, y: 180, width: 440, height: 600))
+        // The bottom would leave the screen: move up instead.
+        XCTAssertEqual(SettingsWindow.frame(fitting: size, current: NSRect(x: 500, y: 100, width: 440, height: 480), visible: visible),
+                       NSRect(x: 500, y: 40, width: 440, height: 600))
+        // Taller than the visible frame: fill it and let Settings scroll.
+        XCTAssertEqual(SettingsWindow.frame(fitting: NSSize(width: 440, height: 950), current: NSRect(x: 500, y: 300, width: 440, height: 480),
+                                            visible: visible),
+                       NSRect(x: 500, y: 40, width: 440, height: 800))
+        // Never above the menu bar.
+        XCTAssertEqual(SettingsWindow.frame(fitting: size, current: NSRect(x: 500, y: 500, width: 440, height: 480), visible: visible),
+                       NSRect(x: 500, y: 240, width: 440, height: 600))
+        // No screen: keep the top.
+        XCTAssertEqual(SettingsWindow.frame(fitting: size, current: NSRect(x: 500, y: 100, width: 440, height: 480), visible: nil),
+                       NSRect(x: 500, y: -20, width: 440, height: 600))
     }
 
     func testAccessStatesForEveryPermissionCombination() {
