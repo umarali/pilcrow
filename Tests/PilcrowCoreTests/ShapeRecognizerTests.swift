@@ -666,13 +666,13 @@ final class ShapeRecognizerTests: XCTestCase {
 
     func testClosedLoopTrimsLongLeadInsAndPreservesLongExits() {
         let circle = oval(rx: 40, ry: 40)
-        for length in [23.0, 32, 80, 135] {
+        for length in [23.0, 32, 50, 80, 135] {
             let tail = polyline([(340, 200), (340 + length, 200 - length / 3)])
             let stroke = circle + tail.dropFirst()
             let leadIn = recognize(Array(stroke.reversed()))
-            if length == 135 {
-                // Including the slope, this tail exceeds 40% of the perimeter.
-                XCTAssertEqual(leadIn, .area(.freeform))
+            if length >= 80 {
+                // Including the slope, these tails exceed 23% of the perimeter.
+                XCTAssertEqual(leadIn, .area(.freeform), "Keep the \(length) pt lead-in")
             } else if case .area(.ellipse(let bounds)) = leadIn {
                 XCTAssertEqual(bounds.size.width, 80, accuracy: 2)
             } else {
@@ -692,11 +692,11 @@ final class ShapeRecognizerTests: XCTestCase {
 
     func testLeadInSeamToleranceScalesWithTheLoop() {
         for radius in [50.0, 75] {
-            for reach in [1.5, 5.0] {
+            for reach in [1.2, 5.0] {
                 let rim = 300 + radius
                 let leadIn = polyline([(rim + reach * radius, 200), (rim, 200)])
                 // A five-degree gap scales with the loop. The five-radius
-                // lead-in exceeds 40% of the perimeter even with that tight gap.
+                // lead-in exceeds 23% of the perimeter even with that tight gap.
                 assertEllipse(reach < 2, for: leadIn + oval(rx: radius, ry: radius, sweep: 355).dropFirst())
                 let widerGap = recognize(leadIn + oval(rx: radius, ry: radius, sweep: 353.5).dropFirst())
                 // The wider gap is within the two-end search range, but too wide to trim a distant lead-in.
@@ -706,22 +706,22 @@ final class ShapeRecognizerTests: XCTestCase {
     }
 
     func testASeamedLoopWithDistantInkAtBothEndsStaysFreeform() {
-        let leadIn = polyline([(400, 200), (340, 200)])
+        let leadIn = polyline([(390, 200), (340, 200)])
         let closed = oval(rx: 40, ry: 40)
-        // The loop is 68% of travel, so the two-end seam search can find it.
+        // The loop is 70% of travel, so the two-end seam search can find it.
         let exit = polyline([(340, 200), (340, 140)])
         assertEllipse(true, for: leadIn + closed.dropFirst())
         XCTAssertEqual(recognize(leadIn + closed.dropFirst() + exit.dropFirst()), .area(.freeform))
     }
 
-    func testLeadInTravelIsLimitedToFortyPercentOfLoopPerimeter() {
+    func testLeadInTravelIsLimitedTo23PercentOfLoopPerimeter() {
         for radius in [20.0, 40, 60] {
             let circle = oval(rx: radius, ry: radius)
             func stroke(leadIn: Double) -> [XY] {
                 [(300 + radius + leadIn, 200)] + circle
             }
-            assertEllipse(true, for: stroke(leadIn: 0.38 * 2 * .pi * radius))
-            for fraction in [0.42, 0.97, 1.03] {
+            assertEllipse(true, for: stroke(leadIn: 0.21 * 2 * .pi * radius))
+            for fraction in [0.25, 0.42, 0.97, 1.03] {
                 XCTAssertEqual(recognize(stroke(leadIn: fraction * 2 * .pi * radius)), .area(.freeform))
             }
         }
@@ -730,11 +730,12 @@ final class ShapeRecognizerTests: XCTestCase {
     }
 
     func testLeadInAreaLimitSeparatesABendFromASecondEnclosure() {
-        let radius = 50.0
-        let loop = oval(rx: radius, ry: radius)
+        // On a circle the travel limit stops a bend first. A slender oval has
+        // more perimeter for its area, so the area limit decides here.
+        let loop = oval(rx: 150, ry: 30)
         for areaFraction in [0.10, 0.14] {
-            let height = areaFraction * .pi * radius * radius / 40
-            let leadIn = polyline([(430, 200), (390, 200 + height), (350, 200)])
+            let height = areaFraction * .pi * 150 * 30 / 50
+            let leadIn = polyline([(550, 200), (500, 200 + height), (450, 200)])
             let stroke = leadIn + loop.dropFirst()
             if areaFraction < 0.12 {
                 assertEllipse(true, for: stroke)
@@ -932,6 +933,119 @@ final class ShapeRecognizerTests: XCTestCase {
         }
     }
 
+    /// A 60 pt bowl that starts at its left side, at (270, 200), and turns up or down first.
+    private func bowl(turningUp: Bool) -> [XY] {
+        (0...96).map { step in
+            let angle = 2 * .pi * Double(step) / 96
+            return (300 - 30 * cos(angle), 200 + (turningUp ? -30 : 30) * sin(angle))
+        }
+    }
+
+    func testLettersDrawnStemFirstKeepTheirStems() {
+        for diameters in [0.9, 1.0, 1.25] {
+            let stem = 60 * diameters
+            let p = polyline([(270, 200 + stem), (270, 200)]) + bowl(turningUp: true).dropFirst()
+            let b = polyline([(270, 200 - stem), (270, 200)]) + bowl(turningUp: false).dropFirst()
+            // A 6 curves into its bowl along an arc twice the bowl's radius.
+            let six = (0...12).map { step -> XY in
+                let angle = stem / 60 * Double(12 - step) / 12
+                return (330 - 60 * cos(angle), 200 - 60 * sin(angle))
+            } + bowl(turningUp: false).dropFirst()
+            for (name, letter) in [("p", p), ("b", b), ("6", six)] {
+                for scale in [0.75, 1, 1.5] {
+                    for degrees in [0.0, 37, 90, 180] {
+                        let stroke = transformedLoop(letter, scale: scale, degrees: degrees, seed: 29)
+                        for ink in [stroke, Array(stroke.reversed())] {
+                            XCTAssertEqual(recognize(ink), .area(.freeform),
+                                           "\(name), stem \(diameters) diameters, scale \(scale), tilt \(degrees)")
+                        }
+                    }
+                }
+            }
+        }
+        // A straight lead-in of 0.6 diameters is 19% of the perimeter, like capture-1126 mark 5's.
+        let leadIn = polyline([(270, 236), (270, 200)]) + bowl(turningUp: true).dropFirst()
+        for scale in [0.75, 1, 1.5] {
+            for degrees in [0.0, 37, 90, 180] {
+                assertEllipse(true, for: transformedLoop(leadIn, scale: scale, degrees: degrees, seed: 29))
+            }
+        }
+    }
+
+    /// A curl beside the seam at (300 + radius, 200), drawn just before a circle that starts there heading down.
+    /// It begins half a radian early, so its last arc runs over its first. It joins the circle smoothly or at a cusp.
+    private func curl(diameter: Double, outside: Bool, smooth: Bool = true, radius: Double) -> [XY] {
+        let r = diameter / 2
+        let center = 300 + radius + (outside ? r : -r)
+        return (0...48).map { step in
+            let angle = (2 * .pi + 0.5) * Double(48 - step) / 48
+            return (center + (outside ? -r : r) * cos(angle), 200 + (smooth ? -r : r) * sin(angle))
+        }
+    }
+
+    func testASecondLoopAtTheSeamKeepsItsInk() {
+        for radius in [60.0, 100, 150] {
+            for diameter in [24.0, 40] {
+                for (outside, smooth) in [(true, true), (true, false), (false, true), (false, false)] {
+                    let stroke = curl(diameter: diameter, outside: outside, smooth: smooth, radius: radius)
+                        + oval(rx: radius, ry: radius).dropFirst()
+                    for degrees in [0.0, 37, 90] {
+                        let ink = transformedLoop(stroke, scale: 1, degrees: degrees, seed: 29)
+                        for points in [ink, Array(ink.reversed())] {
+                            XCTAssertEqual(recognize(points), .area(.freeform),
+                                           "\(diameter) pt curl \(outside ? "outside" : "inside") a \(2 * radius) pt circle, smooth \(smooth), tilt \(degrees)")
+                        }
+                    }
+                }
+            }
+        }
+        // A curl about 8 pt across at pen-down is still stray ink.
+        for radius in [100.0, 150] {
+            let stroke = curl(diameter: 8, outside: true, radius: radius) + oval(rx: radius, ry: radius).dropFirst()
+            for degrees in [0.0, 37, 90] {
+                let ink = transformedLoop(stroke, scale: 1, degrees: degrees, seed: 29)
+                assertEllipse(true, for: ink)
+                assertEllipse(true, for: Array(ink.reversed()))
+            }
+        }
+    }
+
+    /// A circle that runs on past its start. Over the overshoot its radius changes by `drift` times the radius.
+    private func overshoot(radius: Double, degrees: Double, drift: Double) -> [XY] {
+        let sweep = (360 + degrees) * .pi / 180
+        return (0...120).map { step in
+            let angle = sweep * Double(step) / 120
+            let r = radius * (1 + drift * max(0, angle - 2 * .pi) / (degrees * .pi / 180))
+            return (300 + r * cos(angle), 200 + r * sin(angle))
+        }
+    }
+
+    func testOvershootsTidyOnlyWhileTheyFollowTheRimAtEitherEnd() {
+        for radius in [30.0, 60] {
+            for degrees in [80.0, 90, 110, 135] {
+                for tilt in [0.0, 37, 90] {
+                    for seed in [29 as UInt64, 83] {
+                        let rim = transformedLoop(overshoot(radius: radius, degrees: degrees, drift: 0),
+                                                  scale: 1, degrees: tilt, seed: seed)
+                        assertEllipse(true, for: rim)
+                        assertEllipse(true, for: Array(rim.reversed()))
+                        for drift in [-0.25, 0.25] {
+                            let stray = transformedLoop(overshoot(radius: radius, degrees: degrees, drift: drift),
+                                                        scale: 1, degrees: tilt, seed: seed)
+                            let description = "\(degrees)° overshoot drifting \(drift), radius \(radius), tilt \(tilt)"
+                            XCTAssertEqual(recognize(stray), .area(.freeform), description)
+                            XCTAssertEqual(recognize(Array(stray.reversed())), .area(.freeform), description)
+                        }
+                    }
+                }
+            }
+            // Past 1.4 turns the loop keeps its ink in either direction.
+            let long = transformedLoop(overshoot(radius: radius, degrees: 150, drift: 0), scale: 1, degrees: 0, seed: 29)
+            XCTAssertEqual(recognize(long), .area(.freeform))
+            XCTAssertEqual(recognize(Array(long.reversed())), .area(.freeform))
+        }
+    }
+
     func testInteriorHookAllowanceKeepsStrikesAndDistantDentsAsInk() {
         let ellipse = oval(rx: 64, ry: 54)
         let dented = oval(rx: 64, ry: 54) { angle in
@@ -1035,6 +1149,81 @@ final class ShapeRecognizerTests: XCTestCase {
                 }
             }
         }
+    }
+
+    func testOutlineGivesTheSameAnswersAsAScanOfEveryEdge() {
+        var state: UInt64 = 0x9E37_79B9_7F4A_7C15
+        func random() -> Double {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return Double(state >> 11) / Double(1 << 53)
+        }
+        let ring = (0..<1_500).map { index -> Point in
+            let angle = 2 * .pi * Double(index) / 1_500
+            return Point(x: 300 + 80 * cos(angle) + random() - 0.5, y: 200 + 60 * sin(angle) + random() - 0.5)
+        }
+        var walk = [Point(x: 0, y: 0)]
+        for _ in 0..<800 {
+            let last = walk[walk.count - 1]
+            walk.append(Point(x: last.x + 6 * random() - 3, y: last.y + 6 * random() - 3))
+        }
+        let triangle = [Point(x: 0, y: 0), Point(x: 500, y: 3), Point(x: 250, y: 400), Point(x: 0, y: 0)]
+        let flat = [Point(x: 10, y: 50), Point(x: 90, y: 50), Point(x: 40, y: 50)]
+        // Chords across a circle are too long for the grid, so every query checks them.
+        let chords = (0..<400).map { index -> Point in
+            let angle = 2.39996 * Double(index)
+            return Point(x: 300 + 150 * cos(angle), y: 200 + 150 * sin(angle))
+        }
+        let ringWithJumps = ring[..<700] + chords[..<5] + ring[700...] + [ring[0]]
+        for path in [ring + [ring[0]], walk, triangle, flat, [Point(x: 5, y: 5)], chords + [chords[0]], Array(ringWithJumps)] {
+            let outline = ShapeRecognizer.Outline(path)
+            let xs = path.map(\.x), ys = path.map(\.y)
+            // Vertices and edge midpoints sit exactly on the path. Other points fall around it.
+            var queries = stride(from: 0, to: path.count - 1, by: max(1, path.count / 100)).flatMap { index in
+                [path[index], Point(x: (path[index].x + path[index + 1].x) / 2, y: (path[index].y + path[index + 1].y) / 2)]
+            }
+            for _ in 0..<300 {
+                queries.append(Point(x: xs.min()! - 40 + random() * (xs.max()! - xs.min()! + 80),
+                                     y: ys.min()! - 40 + random() * (ys.max()! - ys.min()! + 80)))
+            }
+            for point in queries {
+                let gap = ShapeRecognizer.nearestGap(to: point, on: path)
+                XCTAssertTrue(outline.isWithin(gap, of: point), "\(point)")
+                XCTAssertFalse(outline.isWithin(gap.nextDown, of: point), "\(point)")
+                for limit in [0.5, 4, 30] {
+                    XCTAssertEqual(outline.isWithin(limit, of: point), gap <= limit, "\(point), limit \(limit)")
+                }
+                XCTAssertEqual(outline.contains(point), ShapeRecognizer.contains(point, polygon: path), "\(point)")
+            }
+        }
+    }
+
+    func testDenseStrokesRecognizeInNearLinearTime() {
+        // A circle that runs 45° past its start checks a tail at pen-down or pen-up against the whole loop.
+        func stroke(_ count: Int) -> [NormalizedPoint] {
+            (0..<count).map { index in
+                let angle = 2.25 * .pi * Double(index) / Double(count - 1)
+                return point((300 + 150 * cos(angle), 200 + 120 * sin(angle)))
+            }
+        }
+        func seconds(_ count: Int) -> Double {
+            let forward = stroke(count), reversed = Array(forward.reversed())
+            var best = Double.infinity
+            for _ in 0..<3 {
+                let start = DispatchTime.now().uptimeNanoseconds
+                for points in [forward, reversed] {
+                    guard case .area(.ellipse) = ShapeRecognizer.recognize(points: points, frameSize: frameSize,
+                                                                         existingMarks: []) else {
+                        XCTFail("Expected an oval from \(count) points")
+                        return 0
+                    }
+                }
+                best = min(best, Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9)
+            }
+            return best
+        }
+        // Eight times the points should take about eight times as long. Comparing every pair takes 64 times.
+        let small = seconds(1_000), large = seconds(8_000)
+        XCTAssertLessThan(large, 20 * small, "8,000 points took \(large) s; 1,000 points took \(small) s")
     }
 
     func testSlenderOvalUsesFrameBoundsAfterTilt() {

@@ -30,7 +30,7 @@ Every mark gets a number badge in your Pilcrow colour. A finished mark's number 
 
 If you draw an oval and finish alongside the starting edge, Pilcrow can tidy the loop even when the two ends miss each other.
 
-You can start a circle a little inside the rim, move out and circle back to the join. You can also finish with a short inward hook. The same works at a clear box corner. On a 100 pt circle, an inside hook can go up to 30 pt deep and travel up to 50 pt if the loop closes tightly. Pilcrow can trim an outside lead-in up to 40% of the loop's perimeter. A long line ending in a small loop, a strike through a circle, or a heart with a deep cleft keeps its ink. A squat heart with a shallow cleft can still be tidied into an oval.
+You can start a circle a little inside the rim, move out and circle back to the join. You can also finish with a short inward hook. The same works at a clear box corner. On a 100 pt circle, an inside hook can go up to 30 pt deep and travel up to 50 pt if the loop closes tightly. Pilcrow can trim an outside lead-in up to about a fifth of the loop's perimeter, so the stem of a p, b or 6 stays. A circle that runs on past its start is tidied while the extra ink follows the rim, and keeps its ink if it drifts away, whichever way you drew it. A long line ending in a small loop, a second small loop beside the join, a strike through a circle, or a heart with a deep cleft keeps its ink. A squat heart with a shallow cleft can still be tidied into an oval.
 
 ### Arrows
 
