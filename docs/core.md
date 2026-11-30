@@ -3,7 +3,7 @@
 This is the exact contract for `PilcrowCore`. Its tests and this document
 change together when the contract changes.
 
-`PilcrowCore` owns identity, timing, geometry, transcript alignment, export names and per-mark fix lists. It imports Foundation only. The App owns capture, audio, image rendering, files and delivery. Core, MCP and their tests compile in Swift 6 language mode; the App still builds in Swift 5 mode ([#11](https://github.com/umarali/pilcrow/issues/11)).
+`PilcrowCore` owns identity, timing, geometry, transcript alignment, export names and per-mark fix lists. It imports Foundation only. The App owns capture, audio, image rendering, files and delivery. Every target, including the App and all tests, compiles in Swift 6 language mode.
 
 Times are seconds on one monotonic session clock whose origin `t0` is when the session opens. The App uses the same uptime time base as `NSEvent.timestamp` and `ProcessInfo.systemUptime`.
 

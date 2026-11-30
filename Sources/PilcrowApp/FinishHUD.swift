@@ -149,7 +149,7 @@ private final class FinishPanel: NSPanel {
 final class FinishHUD: NSObject {
     private let capture: FinishedCapture
     private let review: () -> Void
-    private let didDismiss: () -> Void
+    private let didDismiss: @MainActor () -> Void
     private let panel = FinishPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                                    backing: .buffered, defer: false)
     private var timer: Timer?
@@ -159,7 +159,7 @@ final class FinishHUD: NSObject {
     private let colour: PilcrowColour
 
     init(capture: FinishedCapture, copied: Bool, saveFailed: Bool, colour: PilcrowColour,
-         review: @escaping () -> Void, didDismiss: @escaping () -> Void) {
+         review: @escaping () -> Void, didDismiss: @escaping @MainActor () -> Void) {
         self.capture = capture
         self.colour = colour
         self.text = ReceiptText(marks: capture.approval.marks.count, copied: copied, saveFailed: saveFailed)

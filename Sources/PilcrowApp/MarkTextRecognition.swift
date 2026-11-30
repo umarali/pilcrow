@@ -14,7 +14,7 @@ enum MarkTextRecognition {
     /// Call off the main actor. One deadline covers all marks and frames, including queue time.
     /// A serial worker bounds outstanding Vision work across successive captures.
     static func collect(session: Session, originals: [Frame.ID: CGImage], budget: TimeInterval = 0.6,
-                        recognize injected: ((CGImage, Stroke, Frame) -> String?)? = nil) -> [MarkID: String] {
+                        recognize injected: (@Sendable (CGImage, Stroke, Frame) -> String?)? = nil) -> [MarkID: String] {
         guard budget > 0, !originals.isEmpty else { return [:] }
         let deadline = DispatchTime.now() + budget
         let frames = Dictionary(uniqueKeysWithValues: session.frames.map { ($0.id, $0) })
@@ -46,7 +46,7 @@ enum MarkTextRecognition {
         return state.close()
     }
 
-    private struct Work {
+    private struct Work: Sendable {
         let mark: Stroke
         let frame: Frame
         let image: CGImage
@@ -54,7 +54,7 @@ enum MarkTextRecognition {
         let crop: Crop
     }
 
-    private struct Crop {
+    private struct Crop: Sendable {
         let pixels: CGRect
         let sx: Double
         let sy: Double
@@ -185,10 +185,10 @@ enum MarkTextRecognition {
         return hypot(dx, dy)
     }
 
-    struct Region {
+    struct Region: Sendable {
         let bounds: CGRect
         let target: CGPoint?
-        private let accepts: (CGRect) -> Bool
+        private let accepts: @Sendable (CGRect) -> Bool
         func includes(_ text: CGRect) -> Bool { accepts(text) }
 
         init?(mark: Stroke, frame: Frame) {
@@ -200,7 +200,7 @@ enum MarkTextRecognition {
             let frameRect = CGRect(x: 0, y: 0, width: size.width, height: size.height)
             let raw: CGRect
             let targetPoint: CGPoint?
-            let accept: (CGRect) -> Bool
+            let accept: @Sendable (CGRect) -> Bool
             switch mark.shape {
             case .pin, .arrow:
                 let tip: CGPoint
@@ -233,11 +233,13 @@ enum MarkTextRecognition {
                         return x * x + y * y <= 1
                     }
                 case .freeform:
-                    let path = CGMutablePath()
-                    path.addLines(between: points)
-                    path.closeSubpath()
+                    // CGPath isn't Sendable, so the OCR worker builds the outline from the points it needs.
                     accept = { rect in
-                        areaBounds.contains(rect) && CGPath(rect: rect, transform: nil).subtracting(path, using: .evenOdd).isEmpty
+                        guard areaBounds.contains(rect) else { return false }
+                        let path = CGMutablePath()
+                        path.addLines(between: points)
+                        path.closeSubpath()
+                        return CGPath(rect: rect, transform: nil).subtracting(path, using: .evenOdd).isEmpty
                     }
                 }
             case .mark, nil:

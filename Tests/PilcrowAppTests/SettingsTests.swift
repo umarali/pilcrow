@@ -123,6 +123,7 @@ final class SettingsTests: XCTestCase {
         return NSHostingView(rootView: SettingsStoryView(model: model))
     }
 
+    @MainActor
     private func scrollView(in view: NSView) -> NSScrollView? {
         view.subviews.lazy.compactMap { $0 as? NSScrollView ?? self.scrollView(in: $0) }.first
     }
