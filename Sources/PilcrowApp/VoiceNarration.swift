@@ -230,11 +230,26 @@ final class VoiceNarration {
 
     private static let preparationLimit: Duration = .seconds(10)
 
+    /// Warm-ups the caller gave up on whose work has not returned yet. Speech can ignore both
+    /// cancellation and shutdown, so each one may hold its segment for good. Once `limit` are
+    /// outstanding, preparation fails at once instead of leaving another worker suspended.
+    @MainActor
+    final class AbandonedPreparations {
+        static let shared = AbandonedPreparations(limit: 2)
+        let limit: Int
+        fileprivate(set) var outstanding = 0
+
+        init(limit: Int) { self.limit = limit }
+    }
+
     @MainActor
     private final class PreparationWaiter {
         var continuation: CheckedContinuation<AVAudioFormat, Error>?
         /// The format and prepare calls. Cancelled when the caller gives up, in case Speech listens.
         var worker: Task<Void, Never>?
+        /// Set while the analyzer prepares, so giving up can ask it to shut down.
+        var shutdown: (@MainActor () async -> Void)?
+        private var abandoned: AbandonedPreparations?
 
         /// Returns false once an earlier outcome has resumed the caller.
         @discardableResult
@@ -244,26 +259,50 @@ final class VoiceNarration {
             continuation.resume(with: result)
             return true
         }
+
+        /// Ends the caller's wait while the work still runs. Asks a preparing analyzer to shut down
+        /// on its own task, since the suspended worker can't, and counts the work until it returns.
+        func giveUp(with error: Error, counting ledger: AbandonedPreparations) -> Bool {
+            guard resume(with: .failure(error)) else { return false }
+            worker?.cancel()
+            abandoned = ledger
+            ledger.outstanding += 1
+            if let shutdown { Task { await shutdown() } }
+            return true
+        }
+
+        func workEnded() {
+            shutdown = nil
+            abandoned?.outstanding -= 1
+            abandoned = nil
+        }
     }
 
     /// Speech can hang while choosing a format or preparing, and it often ignores cancellation.
-    /// Gives up after `limit` or on cancellation, and passes the cancellation on to that work.
-    /// A format that arrives later is not prepared, and a preparation that finishes later is
-    /// cancelled; neither reaches the session. Later segments pass the session's `format`.
+    /// Gives up after `limit` or on cancellation, passes the cancellation on to that work and,
+    /// if the analyzer is preparing, asks it to shut down. A format that arrives later is not
+    /// prepared, and a preparation that finishes later is shut down again; neither reaches the
+    /// session. Later segments pass the session's `format`. While `abandoned` is full, fails as
+    /// an analyzer failure without starting any work.
     static func prepare(_ segment: some AnalyzerPreparation, in known: AVAudioFormat? = nil,
-                        within limit: Duration) async throws -> AVAudioFormat {
+                        within limit: Duration,
+                        abandoned: AbandonedPreparations = .shared) async throws -> AVAudioFormat {
+        guard abandoned.outstanding < abandoned.limit else {
+            voiceLog.notice("Speech analyzer still busy with \(abandoned.outstanding, privacy: .public) abandoned preparations")
+            throw VoiceFailure.analyzer
+        }
         let waiter = PreparationWaiter()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 waiter.continuation = continuation
                 let deadline = Task { @MainActor in
                     try await Task.sleep(for: limit)
-                    if waiter.resume(with: .failure(VoiceFailure.analyzer)) {
+                    if waiter.giveUp(with: VoiceFailure.analyzer, counting: abandoned) {
                         voiceLog.notice("Speech analyzer preparation timed out")
-                        waiter.worker?.cancel()
                     }
                 }
                 waiter.worker = Task { @MainActor in
+                    defer { waiter.workEnded() }
                     let result: Result<AVAudioFormat, Error>
                     do {
                         let found: AVAudioFormat? = if let known { known } else { await segment.preferredFormat() }
@@ -273,19 +312,19 @@ final class VoiceNarration {
                             deadline.cancel()
                             return
                         }
+                        waiter.shutdown = { await segment.cancelAnalyzer() }
                         try await segment.prepare(in: format)
                         result = .success(format)
                     } catch {
                         result = .failure(error)
                     }
                     deadline.cancel()
+                    // The early shutdown request may have come too soon to stick.
                     if !waiter.resume(with: result), case .success = result { await segment.cancelAnalyzer() }
                 }
             }
         } onCancel: {
-            Task { @MainActor in
-                if waiter.resume(with: .failure(CancellationError())) { waiter.worker?.cancel() }
-            }
+            Task { @MainActor in _ = waiter.giveUp(with: CancellationError(), counting: abandoned) }
         }
     }
 

@@ -16,19 +16,77 @@ enum CaptureOutcome: Sendable {
     case failed(CaptureFailure)
 }
 
+/// What a still leaves out so that no Pilcrow window reaches the PNG.
+struct CaptureExclusion: Equatable {
+    struct ListedWindow {
+        let id: CGWindowID
+        let ownerProcessID: pid_t?
+    }
+
+    struct OwnWindow {
+        /// Nil while AppKit has not given the window a window-server number.
+        let id: CGWindowID?
+        let isVisible: Bool
+        let isCaption: Bool
+    }
+
+    /// Nil when ScreenCaptureKit lists Pilcrow, so the filter leaves out the whole app.
+    var windows: Set<CGWindowID>?
+    /// The caption is not among `windows` and can appear before the still, so it stays hidden.
+    var holdsCaption = false
+    /// A visible Pilcrow window is not among `windows`, so the still would show it.
+    var missesVisibleWindow = false
+
+    /// Without the app in the inventory, the filter can leave out only listed windows. The caption
+    /// appears by itself during a session, so it is held hidden when it is not listed. Settings,
+    /// Review and the receipt can't open during a session, so only a visible one blocks the still.
+    static func plan(processID: pid_t, listedApplications: [pid_t], listedWindows: [ListedWindow],
+                     own: [OwnWindow]) -> CaptureExclusion {
+        if listedApplications.contains(processID) { return CaptureExclusion(windows: nil) }
+        let ownIDs = Set(own.compactMap(\.id))
+        let excluded = Set(listedWindows.filter { $0.ownerProcessID == processID || ownIDs.contains($0.id) }.map(\.id))
+        let missing = own.filter { window in window.id.map { !excluded.contains($0) } ?? true }
+        return CaptureExclusion(windows: excluded,
+                                holdsCaption: missing.contains(where: \.isCaption),
+                                missesVisibleWindow: missing.contains { $0.isVisible && !$0.isCaption })
+    }
+}
+
+/// The live-words caption, which a still keeps hidden when it can't leave it out.
+@MainActor
+protocol CaptionHolding: AnyObject {
+    /// Hides the caption at once and keeps it hidden until the returned release runs.
+    func holdHidden() -> () -> Void
+}
+
 @MainActor
 final class CaptureTask {
     private static let timeout: Duration = .seconds(5)
+    private weak var caption: (any CaptionHolding)?
+    private var releaseCaption: (() -> Void)?
     private var completion: ((CaptureOutcome) -> Void)?
     private var capture: Task<Void, Never>?
     private var deadline: Task<Void, Never>?
     private var waiter: CheckedContinuation<Void, Never>?
 
-    init(frame: Frame, scale: CGFloat, completion: @escaping (CaptureOutcome) -> Void) {
+    convenience init(frame: Frame, scale: CGFloat, caption: (any CaptionHolding)?,
+                     completion: @escaping (CaptureOutcome) -> Void) {
+        self.init(caption: caption, completion: completion) { holdCaption in
+            await Capture.frame(frame, scale: scale, holdCaption: holdCaption)
+        }
+    }
+
+    /// `capture` calls `holdCaption` before a still that needs the caption hidden. It returns
+    /// false once the task has resolved. The hold lasts until the task resolves, even if the
+    /// capture never returns; a later image is discarded.
+    init(caption: (any CaptionHolding)?, timeout: Duration = CaptureTask.timeout,
+         completion: @escaping (CaptureOutcome) -> Void,
+         capture operation: @escaping @MainActor (_ holdCaption: @escaping @MainActor () -> Bool) async -> CaptureOutcome) {
+        self.caption = caption
         self.completion = completion
-        let expires = ContinuousClock.now + Self.timeout
+        let expires = ContinuousClock.now + timeout
         capture = Task { [weak self] in
-            let outcome = await Capture.frame(frame, scale: scale)
+            let outcome = await operation { self?.holdCaption() ?? false }
             guard !Task.isCancelled else { return }
             self?.resolve(ContinuousClock.now < expires ? outcome : .failed(.timedOut))
         }
@@ -53,9 +111,17 @@ final class CaptureTask {
         }
     }
 
+    private func holdCaption() -> Bool {
+        guard completion != nil else { return false }
+        if releaseCaption == nil { releaseCaption = caption?.holdHidden() }
+        return true
+    }
+
     private func resolve(_ outcome: CaptureOutcome) {
         guard let completion else { return }
         self.completion = nil
+        releaseCaption?()
+        releaseCaption = nil
         capture?.cancel()
         capture = nil
         deadline?.cancel()
@@ -87,7 +153,9 @@ enum Capture {
             configuration.width = Int((region.width * screen.backingScaleFactor).rounded())
             configuration.height = Int((region.height * screen.backingScaleFactor).rounded())
             configuration.showsCursor = false
-            _ = try await SCScreenshotManager.captureImage(contentFilter: filter(for: display, in: content),
+            // The probe's pixels are discarded, so it leaves out what it can.
+            let filter = filter(exclusion(in: content), for: display, in: content)
+            _ = try await SCScreenshotManager.captureImage(contentFilter: filter,
                                                            configuration: configuration)
             return !Task.isCancelled
         } catch {
@@ -96,7 +164,7 @@ enum Capture {
         }
     }
 
-    static func frame(_ frame: Frame, scale: CGFloat) async -> CaptureOutcome {
+    static func frame(_ frame: Frame, scale: CGFloat, holdCaption: @MainActor () -> Bool) async -> CaptureOutcome {
         let size = CGSize(width: frame.boundsInPoints.width, height: frame.boundsInPoints.height)
         guard !Task.isCancelled else { return .failed(.cancelled) }
         guard CGPreflightScreenCaptureAccess() else {
@@ -120,7 +188,16 @@ enum Capture {
             return .failed(.unavailable)
         }
 
-        let filter = filter(for: display, in: content)
+        let exclusion = exclusion(in: content)
+        if exclusion.missesVisibleWindow {
+            log.notice("A visible Pilcrow window is missing from shareable content; no still")
+            return .failed(.unavailable)
+        }
+        if exclusion.holdsCaption {
+            log.notice("Caption missing from shareable content; hiding it for the still")
+            guard holdCaption() else { return .failed(.cancelled) }
+        }
+        let filter = filter(exclusion, for: display, in: content)
         // Newly created filters may report incomplete metadata. Configure from the
         // display geometry and let Core validate the resulting image's aspect ratio.
         if filter.contentRect.size != size { log.notice("Filter content rectangle size differs") }
@@ -146,17 +223,26 @@ enum Capture {
         return .image(image, uptime: ProcessInfo.processInfo.systemUptime)
     }
 
-    private static func filter(for display: SCDisplay, in content: SCShareableContent) -> SCContentFilter {
+    private static func exclusion(in content: SCShareableContent) -> CaptureExclusion {
+        CaptureExclusion.plan(
+            processID: ProcessInfo.processInfo.processIdentifier,
+            listedApplications: content.applications.map(\.processID),
+            listedWindows: content.windows.map { .init(id: $0.windowID, ownerProcessID: $0.owningApplication?.processID) },
+            own: NSApp.windows.map {
+                .init(id: $0.windowNumber > 0 ? CGWindowID(exactly: $0.windowNumber) : nil,
+                      isVisible: $0.isVisible, isCaption: $0 is LiveWordsPanel)
+            })
+    }
+
+    private static func filter(_ exclusion: CaptureExclusion, for display: SCDisplay,
+                               in content: SCShareableContent) -> SCContentFilter {
         let pid = ProcessInfo.processInfo.processIdentifier
-        if let app = content.applications.first(where: { $0.processID == pid }) {
+        if exclusion.windows == nil, let app = content.applications.first(where: { $0.processID == pid }) {
             return SCContentFilter(display: display, excludingApplications: [app], exceptingWindows: [])
         }
-        log.info("Pilcrow missing from shareable applications; excluding its windows by process")
-        let ownWindowIDs = Set(NSApp.windows.compactMap { CGWindowID(exactly: $0.windowNumber) })
-        let windows = content.windows.filter {
-            $0.owningApplication?.processID == pid || ownWindowIDs.contains($0.windowID)
-        }
-        return SCContentFilter(display: display, excludingWindows: windows)
+        log.info("Pilcrow missing from shareable applications; excluding its windows")
+        let ids = exclusion.windows ?? []
+        return SCContentFilter(display: display, excludingWindows: content.windows.filter { ids.contains($0.windowID) })
     }
 
     private static func failure(at step: String, error: Error) -> CaptureOutcome {
