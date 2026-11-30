@@ -19,6 +19,27 @@ private final class FakeApps: AppLookup {
     func bundle(ofApplicationAt url: URL) -> AppBundle? { bundles[url] }
 }
 
+/// Records which thread read the handler's Info.plist.
+private final class ThreadRecordingApps: AppLookup, @unchecked Sendable {
+    let handler: URL
+    let terminal: URL
+    private let lock = NSLock()
+    private var readOnMain: [Bool] = []
+    var reads: [Bool] { lock.withLock { readOnMain } }
+
+    init(handler: URL, terminal: URL) {
+        self.handler = handler
+        self.terminal = terminal
+    }
+
+    func urlForApplication(toOpen url: URL) -> URL? { handler }
+    func urlForApplication(withBundleIdentifier bundleIdentifier: String) -> URL? { terminal }
+    func bundle(ofApplicationAt url: URL) -> AppBundle? {
+        lock.withLock { readOnMain.append(Thread.isMainThread) }
+        return AppBundle(identifier: "com.mitchellh.ghostty", version: "1.3.0")
+    }
+}
+
 final class SendTerminalTests: XCTestCase {
     private let script = URL(fileURLWithPath: "/Users/me/Library/Application Support/Pilcrow/Outbox/ID/send.command")
     private let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")
@@ -94,11 +115,24 @@ final class SendTerminalTests: XCTestCase {
     }
 
     func testWorkspaceReadsBundleFromTheAppOnDisk() throws {
-        let bundle = try XCTUnwrap(NSWorkspace.shared.bundle(ofApplicationAt: terminal))
+        let bundle = try XCTUnwrap(WorkspaceApps().bundle(ofApplicationAt: terminal))
         XCTAssertEqual(bundle.identifier, "com.apple.Terminal")
         XCTAssertEqual(bundle.version, Bundle(url: terminal)?.infoDictionary?["CFBundleShortVersionString"] as? String)
         XCTAssertNotNil(bundle.version)
-        XCTAssertNil(NSWorkspace.shared.bundle(ofApplicationAt: URL(fileURLWithPath: "/nonexistent/None.app")))
+        XCTAssertNil(WorkspaceApps().bundle(ofApplicationAt: URL(fileURLWithPath: "/nonexistent/None.app")))
+    }
+
+    /// Send asks from the main actor, but a handler on a slow volume must not stall it:
+    /// the Info.plist read happens elsewhere, fresh on every send.
+    @MainActor
+    func testSendReadsTheHandlerBundleOffTheMainActor() async {
+        let ghostty = URL(fileURLWithPath: "/Applications/Ghostty.app")
+        let lookup = ThreadRecordingApps(handler: ghostty, terminal: terminal)
+        var chosen = await SendTerminal.resolve(for: script, in: lookup)
+        XCTAssertEqual(chosen, ghostty)
+        chosen = await SendTerminal.resolve(for: script, in: lookup)
+        XCTAssertEqual(chosen, ghostty)
+        XCTAssertEqual(lookup.reads, [false, false], "Each send reads Info.plist again, off the main thread")
     }
 
     /// Any terminal runs the same script, so the project path keeps its quoting.

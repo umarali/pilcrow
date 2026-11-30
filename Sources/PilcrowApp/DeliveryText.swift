@@ -148,6 +148,12 @@ enum SendTerminal {
                                            "com.mitchellh.ghostty": [1, 3, 0],
                                            "dev.warp.Warp-Stable": [], "dev.warp.Warp-Preview": []]
 
+    /// The lookup reads the handler's Info.plist, which can stall on a slow volume, so it runs
+    /// off the caller's actor. The caller opens the script once this returns.
+    static func resolve(for script: URL, in apps: some AppLookup & Sendable) async -> URL? {
+        await Task.detached { application(for: script, in: apps) }.value
+    }
+
     static func application(for script: URL, in apps: AppLookup) -> URL? {
         if let handler = apps.urlForApplication(toOpen: script),
            let bundle = apps.bundle(ofApplicationAt: handler), let minimum = runners[bundle.identifier],

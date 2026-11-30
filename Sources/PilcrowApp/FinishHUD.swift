@@ -67,7 +67,7 @@ final class FinishedCapture {
             let item = try await outbox.route(approval, destination: destination, project: project, shellPath: shellPath)
             if destination.command != nil {
                 let script = item.appendingPathComponent("send.command")
-                guard let terminal = SendTerminal.application(for: script, in: NSWorkspace.shared) else {
+                guard let terminal = await SendTerminal.resolve(for: script, in: WorkspaceApps()) else {
                     throw DeliveryFailure("Couldn’t find Terminal. The capture was kept.")
                 }
                 _ = try await NSWorkspace.shared.open([script],
@@ -145,7 +145,14 @@ final class FinishedCapture {
 
 }
 
-extension NSWorkspace: AppLookup {
+/// LaunchServices for a Review send, usable off the main actor.
+struct WorkspaceApps: AppLookup, Sendable {
+    func urlForApplication(toOpen url: URL) -> URL? { NSWorkspace.shared.urlForApplication(toOpen: url) }
+
+    func urlForApplication(withBundleIdentifier bundleIdentifier: String) -> URL? {
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier)
+    }
+
     /// Reads Info.plist on each send: `Bundle(url:)` caches it, and the app may update while Pilcrow runs.
     func bundle(ofApplicationAt url: URL) -> AppBundle? {
         guard let info = NSDictionary(contentsOf: url.appendingPathComponent("Contents/Info.plist")),
