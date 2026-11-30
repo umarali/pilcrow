@@ -126,6 +126,13 @@ stop mistakes and other people with write access, not the admin. To approve
 each run before it gets the secrets, add yourself as a required reviewer of the
 `release` environment.
 
+Keep both rulesets active once they're set up, including while you check them.
+[Manual testing](manual-testing.md#release) moves, deletes and leaves behind
+test tags only in a disposable repository, and checks this repository's
+rulesets by reading them. With the rulesets on, a `v*` tag can't be deleted.
+A tag whose run stopped at the version or `main` check stays, and a re-run
+checks out the same commit and stops at the same check.
+
 The workflow pins each action to a full commit SHA, with the version in a
 comment. To update an action, look up the commit for the new version tag in
 that action's repository, check that it's the commit the release points to,
@@ -161,8 +168,8 @@ If a run fails before it creates the draft, fix the cause and re-run it from
 the Actions tab. A re-run stops if a release for the tag already exists, so
 delete the draft first. If the code needs a fix, don't move or reuse the tag.
 Delete any draft, set the next version, merge the fix to `main`, and tag the
-new version. Without the tag rulesets, a tag can also be deleted with
-`git push origin :v0.1.0` and `git tag -d v0.1.0` before you tag again.
+new version. The old tag stays where it is. Don't disable the rulesets to
+remove it.
 
 To check a download, put the zip and its `.sha256` file in one folder and run
 `shasum -a 256 -c Pilcrow-0.1.0.zip.sha256`.

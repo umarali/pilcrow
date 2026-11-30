@@ -314,6 +314,66 @@ final class ReleaseWorkflowTests: XCTestCase {
         XCTAssertTrue(moved.output.contains(Self.other) && moved.output.contains(Self.built), "Name both commits: \(moved.output)")
     }
 
+    // MARK: The release checks
+
+    /// The lines under `heading`, up to the next heading of the same or a higher level.
+    private func section(_ heading: String, of path: String) throws -> String {
+        let lines = try read(path).components(separatedBy: "\n")
+        let start = try XCTUnwrap(lines.firstIndex(of: heading), "\(path) should have \(heading)")
+        let level = heading.prefix { $0 == "#" }.count
+        let rest = lines[(start + 1)...].prefix { line in
+            let hashes = line.prefix { $0 == "#" }.count
+            return !(hashes > 0 && hashes <= level && line.dropFirst(hashes).hasPrefix(" "))
+        }
+        return rest.joined(separator: "\n")
+    }
+
+    /// Release-tag protection stays on throughout. Checks that move, delete or leave behind a
+    /// `v*` tag run in a disposable repository, and nothing asks to disable a ruleset or to
+    /// delete or move a tag in the real one.
+    func testReleaseChecksKeepTagProtectionOn() throws {
+        let checks = [
+            ("docs/manual-testing.md", try section("## Release", of: "docs/manual-testing.md")),
+            ("docs/building.md", try section("## Release", of: "docs/building.md")),
+        ]
+        for (path, text) in checks {
+            for forbidden in ["**Disabled**", "git push origin :", "git push --force origin", "git push -f origin"] {
+                XCTAssertFalse(text.contains(forbidden), "\(path) should not ask for \(forbidden) on the real repository")
+            }
+        }
+        let manual = checks[0].1
+        XCTAssertTrue(manual.contains("disposable repository"), "Destructive ruleset checks need a disposable repository")
+        XCTAssertTrue(manual.contains("gh repo delete"), "The disposable repository is deleted afterwards")
+    }
+
+    /// The tags the release checks push stop at the version check, on every run and re-run.
+    func testVersionCheckRefusesTheChecklistTags() throws {
+        let check = try script(of: try step(containing: "id: version"))
+        let folder = try scratchFolder()
+        let core = folder.appendingPathComponent("Sources/PilcrowCore")
+        try FileManager.default.createDirectory(at: core, withIntermediateDirectories: true)
+        try "public enum PilcrowCore {\n    public static let version = \"0.1.0\"\n}\n"
+            .write(to: core.appendingPathComponent("PilcrowCore.swift"), atomically: true, encoding: .utf8)
+        let git = folder.appendingPathComponent("bin/git")
+        try "#!/bin/sh\necho \(Self.built)\n".write(to: git, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: git.path)
+        let manual = try section("## Release", of: "docs/manual-testing.md")
+        for tag in ["v0.0.0-ruleset-check", "v0.0.0-version-check"] {
+            XCTAssertTrue(manual.contains(tag), "docs/manual-testing.md should use \(tag)")
+            let output = folder.appendingPathComponent("output")
+            try Data().write(to: output)
+            let result = try run(check, environment: ["GITHUB_REF_NAME": tag, "GITHUB_OUTPUT": output.path], in: folder)
+            XCTAssertNotEqual(result.status, 0, "\(tag) should stop at the version check")
+            XCTAssertTrue(result.output.contains("::error::Tag \(tag) does not match PilcrowCore.version (0.1.0)"), result.output)
+            XCTAssertEqual(try String(contentsOf: output, encoding: .utf8), "", "\(tag) should record no version or commit")
+        }
+        let output = folder.appendingPathComponent("output")
+        try Data().write(to: output)
+        let release = try run(check, environment: ["GITHUB_REF_NAME": "v0.1.0", "GITHUB_OUTPUT": output.path], in: folder)
+        XCTAssertEqual(release.status, 0, release.output)
+        XCTAssertEqual(try String(contentsOf: output, encoding: .utf8), "version=0.1.0\ncommit=\(Self.built)\n")
+    }
+
     func testActionsArePinnedToFullCommits() throws {
         let release = actions(in: try workflow())
         XCTAssertFalse(release.isEmpty)
