@@ -70,9 +70,10 @@ final class CaptureTask {
     private var waiter: CheckedContinuation<Void, Never>?
 
     convenience init(frame: Frame, scale: CGFloat, caption: (any CaptionHolding)?,
+                     source: StillSource = .screenCaptureKit,
                      completion: @escaping (CaptureOutcome) -> Void) {
         self.init(caption: caption, completion: completion) { holdCaption in
-            await Capture.frame(frame, scale: scale, holdCaption: holdCaption)
+            await Capture.frame(frame, scale: scale, holdCaption: holdCaption, source: source)
         }
     }
 
@@ -164,63 +165,74 @@ enum Capture {
         }
     }
 
-    static func frame(_ frame: Frame, scale: CGFloat, holdCaption: @MainActor () -> Bool) async -> CaptureOutcome {
+    /// Takes a still of `frame`'s display, leaving out Pilcrow's windows. Hides the caption
+    /// through `holdCaption` first when `source` can't leave it out.
+    static func frame(_ frame: Frame, scale: CGFloat, holdCaption: @MainActor () -> Bool,
+                      source: StillSource = .screenCaptureKit) async -> CaptureOutcome {
         let size = CGSize(width: frame.boundsInPoints.width, height: frame.boundsInPoints.height)
         guard !Task.isCancelled else { return .failed(.cancelled) }
-        guard CGPreflightScreenCaptureAccess() else {
+        guard source.hasAccess() else {
             log.notice("Frame Screen Recording preflight denied")
             return .failed(.permissionNeeded)
         }
-        let content: SCShareableContent
+        let listed: StillSource.Listing?
         do {
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            listed = try await source.list(frame.displayID)
         } catch {
-            return failure(at: "SCShareableContent", error: error)
+            return failure(at: "SCShareableContent", error: error, hasAccess: source.hasAccess)
         }
         guard !Task.isCancelled else { return .failed(.cancelled) }
-        guard let display = content.displays.first(where: { $0.displayID == frame.displayID }) else {
+        guard let listing = listed else {
             log.notice("Marked display missing from shareable content")
             return .failed(.unavailable)
         }
-        guard let screen = NSScreen.screens.first(where: { $0.displayID == frame.displayID }),
-              screen.frame.size == size, screen.backingScaleFactor == scale else {
+        guard let screen = source.screen(frame.displayID), screen.size == size, screen.scale == scale else {
             log.notice("Display geometry changed before capture")
             return .failed(.unavailable)
         }
 
-        let exclusion = exclusion(in: content)
-        if exclusion.missesVisibleWindow {
+        if listing.exclusion.missesVisibleWindow {
             log.notice("A visible Pilcrow window is missing from shareable content; no still")
             return .failed(.unavailable)
         }
-        if exclusion.holdsCaption {
+        if listing.exclusion.holdsCaption {
             log.notice("Caption missing from shareable content; hiding it for the still")
             guard holdCaption() else { return .failed(.cancelled) }
         }
-        let filter = filter(exclusion, for: display, in: content)
-        // Newly created filters may report incomplete metadata. Configure from the
-        // display geometry and let Core validate the resulting image's aspect ratio.
-        if filter.contentRect.size != size { log.notice("Filter content rectangle size differs") }
-        if CGFloat(filter.pointPixelScale) != scale { log.notice("Filter pixel scale differs") }
-
-        let configuration = SCStreamConfiguration()
-        configuration.width = Int((size.width * scale).rounded())
-        configuration.height = Int((size.height * scale).rounded())
-        configuration.showsCursor = false
-        configuration.captureResolution = .best
-        if let name = CGDisplayCopyColorSpace(frame.displayID).name {
-            configuration.colorSpaceName = name
-        }
         guard !Task.isCancelled else { return .failed(.cancelled) }
-        guard CGPreflightScreenCaptureAccess() else { return .failed(.permissionNeeded) }
+        guard source.hasAccess() else { return .failed(.permissionNeeded) }
         let image: CGImage
         do {
-            image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+            image = try await listing.shoot(size, scale)
         } catch {
-            return failure(at: "captureImage", error: error)
+            return failure(at: "captureImage", error: error, hasAccess: source.hasAccess)
         }
         guard !Task.isCancelled else { return .failed(.cancelled) }
         return .image(image, uptime: ProcessInfo.processInfo.systemUptime)
+    }
+
+    /// Lists ScreenCaptureKit's content and shoots with a filter built from it.
+    fileprivate static func listScreenCaptureKit(_ displayID: CGDirectDisplayID) async throws -> StillSource.Listing? {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        guard let display = content.displays.first(where: { $0.displayID == displayID }) else { return nil }
+        let exclusion = exclusion(in: content)
+        return .init(exclusion: exclusion) { size, scale in
+            let filter = filter(exclusion, for: display, in: content)
+            // Newly created filters may report incomplete metadata. Configure from the
+            // display geometry and let Core validate the resulting image's aspect ratio.
+            if filter.contentRect.size != size { log.notice("Filter content rectangle size differs") }
+            if CGFloat(filter.pointPixelScale) != scale { log.notice("Filter pixel scale differs") }
+
+            let configuration = SCStreamConfiguration()
+            configuration.width = Int((size.width * scale).rounded())
+            configuration.height = Int((size.height * scale).rounded())
+            configuration.showsCursor = false
+            configuration.captureResolution = .best
+            if let name = CGDisplayCopyColorSpace(displayID).name {
+                configuration.colorSpaceName = name
+            }
+            return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+        }
     }
 
     private static func exclusion(in content: SCShareableContent) -> CaptureExclusion {
@@ -245,7 +257,8 @@ enum Capture {
         return SCContentFilter(display: display, excludingWindows: content.windows.filter { ids.contains($0.windowID) })
     }
 
-    private static func failure(at step: String, error: Error) -> CaptureOutcome {
+    private static func failure(at step: String, error: Error,
+                                hasAccess: @MainActor () -> Bool = CGPreflightScreenCaptureAccess) -> CaptureOutcome {
         guard !Task.isCancelled else { return .failed(.cancelled) }
         if let streamError = error as? SCStreamError {
             log.notice("\(step, privacy: .public) failed with SCStreamError \(streamError.code.rawValue, privacy: .public)")
@@ -254,6 +267,31 @@ enum Capture {
             let error = error as NSError
             log.notice("\(step, privacy: .public) failed with \(error.domain, privacy: .public) code \(error.code, privacy: .public)")
         }
-        return .failed(CGPreflightScreenCaptureAccess() ? .unavailable : .permissionNeeded)
+        return .failed(hasAccess() ? .unavailable : .permissionNeeded)
     }
+}
+
+/// What a still needs from the system. Tests stand in for ScreenCaptureKit and the screens.
+@MainActor
+struct StillSource {
+    struct Listing {
+        /// What the still can leave out, from the same inventory.
+        var exclusion: CaptureExclusion
+        /// Takes the still at the display's size in points and backing scale.
+        var shoot: @MainActor (_ size: CGSize, _ scale: CGFloat) async throws -> CGImage
+    }
+
+    /// Screen Recording access, checked without prompting.
+    var hasAccess: @MainActor () -> Bool
+    /// Lists shareable content, or nil when it doesn't list the display.
+    var list: @MainActor (_ displayID: CGDirectDisplayID) async throws -> Listing?
+    /// The display's current size in points and backing scale, if it is still attached.
+    var screen: @MainActor (_ displayID: CGDirectDisplayID) -> (size: CGSize, scale: CGFloat)?
+
+    static let screenCaptureKit = StillSource(
+        hasAccess: { CGPreflightScreenCaptureAccess() },
+        list: { try await Capture.listScreenCaptureKit($0) },
+        screen: { id in
+            NSScreen.screens.first(where: { $0.displayID == id }).map { ($0.frame.size, $0.backingScaleFactor) }
+        })
 }

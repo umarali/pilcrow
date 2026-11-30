@@ -175,6 +175,35 @@ final class VoicePreparationTests: XCTestCase {
         XCTAssertEqual(second.preparations, 1)
     }
 
+    /// Speech's shutdown can end a hung preparation with an error and then never return itself.
+    /// The slot stays taken until both the preparation and that shutdown have returned.
+    func testAShutdownThatNeverReturnsKeepsItsSlot() async throws {
+        let abandoned = VoiceNarration.AbandonedPreparations(limit: 2)
+        var analyzers: [FakeAnalyzer] = []
+        for _ in 0..<4 {
+            let analyzer = FakeAnalyzer(hangsOn: .prepare, shutdown: .failsPrepareThenHangs)
+            analyzers.append(analyzer)
+            let failure = await failure(preparing: analyzer, within: .milliseconds(50), abandoned: abandoned)
+            XCTAssertEqual(failure as? VoiceFailure, .analyzer)
+            guard analyzer.preparations > 0 else { continue }
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !(analyzer.prepareReturned && analyzer.isShuttingDown), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertTrue(analyzer.prepareReturned, "The shutdown ends the preparation with an error")
+            XCTAssertTrue(analyzer.isShuttingDown, "The shutdown itself is still suspended")
+        }
+        XCTAssertEqual(analyzers.map(\.preparations), [1, 1, 0, 0])
+        XCTAssertEqual(analyzers.map(\.cancellations), [1, 1, 0, 0])
+        XCTAssertEqual(abandoned.outstanding, 2)
+
+        analyzers[0].finishShutdown()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while abandoned.outstanding > 1, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(abandoned.outstanding, 1, "A returned shutdown frees its slot")
+        analyzers[1].finishShutdown()
+    }
+
     /// Returns how preparation ended, failing the test if it is still waiting after two seconds.
     private func failure(preparing analyzer: FakeAnalyzer, within limit: Duration, cancelling: Bool = false,
                          waitForPrepare: Bool = false,
@@ -209,21 +238,39 @@ final class VoicePreparationTests: XCTestCase {
 @MainActor
 private final class FakeAnalyzer: AnalyzerPreparation {
     enum Step { case format, prepare }
+    /// What asking the analyzer to shut down does.
+    enum Shutdown {
+        /// Returns at once and leaves any hang alone.
+        case ignored
+        /// Returns at once and ends the hang.
+        case endsHang
+        /// Makes the hung preparation throw, then never returns itself.
+        case failsPrepareThenHangs
+    }
 
     let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
     var cancelled: () -> Void = {}
     private(set) var cancellations = 0
     private(set) var formatsReturned = 0
     private(set) var preparations = 0
+    private(set) var prepareReturned = false
     private(set) var workerCancelled = false
     var isHanging: Bool { hung != nil }
+    var isShuttingDown: Bool { shutdownHung != nil }
     private let hangsOn: Step?
-    private let shutdownEndsHang: Bool
+    private let shutdown: Shutdown
     private var hung: CheckedContinuation<Void, Never>?
+    private var shutdownHung: CheckedContinuation<Void, Never>?
+    private var prepareFailure: Error?
 
     init(hangsOn: Step? = nil, shutdownEndsHang: Bool = false) {
         self.hangsOn = hangsOn
-        self.shutdownEndsHang = shutdownEndsHang
+        self.shutdown = shutdownEndsHang ? .endsHang : .ignored
+    }
+
+    init(hangsOn: Step?, shutdown: Shutdown) {
+        self.hangsOn = hangsOn
+        self.shutdown = shutdown
     }
 
     func preferredFormat() async -> AVAudioFormat? {
@@ -234,18 +281,34 @@ private final class FakeAnalyzer: AnalyzerPreparation {
 
     func prepare(in format: AVAudioFormat) async throws {
         preparations += 1
+        defer { prepareReturned = true }
         if hangsOn == .prepare { await hang() }
+        if let prepareFailure { throw prepareFailure }
     }
 
     func cancelAnalyzer() async {
         cancellations += 1
         cancelled()
-        if shutdownEndsHang { finishLate() }
+        switch shutdown {
+        case .ignored:
+            break
+        case .endsHang:
+            finishLate()
+        case .failsPrepareThenHangs:
+            prepareFailure = CancellationError()
+            finishLate()
+            await withCheckedContinuation { shutdownHung = $0 }
+        }
     }
 
     func finishLate() {
         hung?.resume()
         hung = nil
+    }
+
+    func finishShutdown() {
+        shutdownHung?.resume()
+        shutdownHung = nil
     }
 
     /// Like Speech, keeps waiting after cancellation, but records that it was asked to stop.

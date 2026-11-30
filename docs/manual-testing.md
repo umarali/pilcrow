@@ -111,9 +111,26 @@ Use a signed build from [Building Pilcrow](building.md). Prepare a disposable do
 
 ## Release
 
+- [ ] Check the rulesets and the workflow's refusals in a disposable repository, so protection on this repository stays on throughout. Its test tags can't be moved or deleted either, and the whole repository is deleted at the end. Create it, push `main` to it, add the two tag rulesets from [Building](building.md#protect-release-tags), and add a `release` environment with no secrets.
+
+  ```sh
+  gh repo create pilcrow-release-check --private
+  git remote add check https://github.com/<you>/pilcrow-release-check.git
+  git push check main
+  ```
+
+  1. Push `main` as `v0.0.0-ruleset-check` with `git push check main:refs/tags/v0.0.0-ruleset-check`. The test tags in these steps are never created locally, so a later `git push --tags` can't send one here. Its Release run should stop at the secrets check. Try to move it (`git push --force check main~1:refs/tags/v0.0.0-ruleset-check`) and to delete it (`git push check :v0.0.0-ruleset-check`). Expect GitHub to reject both. From an account without bypass, if you have one, invite it with write access and expect pushing a `v*` tag to be rejected.
+  2. Add the five secrets to the disposable `release` environment with a placeholder such as `placeholder` as each value, never the real ones. Push `main` as `v0.0.0-version-check` (`git push check main:refs/tags/v0.0.0-version-check`). Expect the run to stop at the version check, and to stop there again when you re-run it.
+  3. Make a commit that isn't on `main` and push it as the release tag: `git switch -c release-check main`, `git commit --allow-empty -m "Off-main check"`, then `git push check HEAD:refs/tags/v<version>`, where `<version>` is `PilcrowCore.version`. Expect the run to stop at the `main` check. Run `git switch -` and `git branch -D release-check`.
+  4. Each check should stop with a clear error and leave no release. From each ruleset's **…** menu choose **Export ruleset** to keep the checked JSON. Then delete the disposable repository and its remote: `gh auth refresh -s delete_repo`, `gh repo delete <you>/pilcrow-release-check`, `git remote remove check`.
+- [ ] In this repository, add the two rulesets, or import the exported ones under **New ruleset → Import a ruleset**, and check them without pushing a test tag. Expect two `active` tag rulesets that include `refs/tags/v*`: "Release tags never move" with the rules `update`, `deletion` and `non_fast_forward` and an empty bypass list, and the other with `creation` and you or the Repository admin role as bypass.
+
+  ```sh
+  gh api repos/umarali/pilcrow/rulesets --jq '.[] | [.id, .name, .target, .enforcement] | @tsv'
+  gh api repos/umarali/pilcrow/rulesets/<id> --jq '{enforcement, include: .conditions.ref_name.include, rules: [.rules[].type], bypass: .bypass_actors}'
+  ```
+
 - [ ] Add the five release secrets to a `release` environment limited to `v*` tags, as in [Building](building.md#release). Push a tag that matches `PilcrowCore.version`. Expect the Release run to pass and leave a draft release with `Pilcrow-X.Y.Z.zip` and `Pilcrow-X.Y.Z.zip.sha256`. Check the log: no secret value appears, the spctl output shows `source=Notarized Developer ID`, and the delete-keychain step ran. The draft's notes should start with `Built from commit` and the SHA that `git rev-parse 'vX.Y.Z^{commit}'` prints after `git fetch --force origin tag vX.Y.Z`.
-- [ ] With the two tag rulesets from [Building](building.md#protect-release-tags) active, tag a commit on `main` as `v0.0.0-ruleset-check` and push it. Its Release run should stop at the version check. Try to move it (`git push --force origin HEAD~1:refs/tags/v0.0.0-ruleset-check`) and to delete it (`git push origin :v0.0.0-ruleset-check`). Expect GitHub to reject both. From an account without bypass, if you have one, expect pushing a `v*` tag to be rejected. Then set the "never move" ruleset to **Disabled**, delete the tag, and set the ruleset back to **Active**.
-- [ ] Push a tag that does not match the version, tag a commit that isn't on `main`, or run before the secrets are added. Expect the run to stop at the tag, `main` or secrets check with a clear error and no release. Delete that tag afterwards.
 - [ ] On a Mac that has never built Pilcrow, download the zip from the draft in Safari. Run `shasum -a 256 -c` against the `.sha256`, unzip, move Pilcrow.app to /Applications and open it. Expect only the standard "downloaded from the internet" prompt naming the developer, with no unidentified-developer or malware warning. `spctl -a -vv` and `xcrun stapler validate` on /Applications/Pilcrow.app should both pass.
 - [ ] Using the downloaded build, grant Screen Recording, quit and reopen. Expect access to persist. Copy the Claude Code MCP setup command from Settings and check that it points at /Applications/Pilcrow.app, not an AppTranslocation path. Then publish the draft.
 

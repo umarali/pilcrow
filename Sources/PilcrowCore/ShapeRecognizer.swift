@@ -317,8 +317,9 @@ public enum ShapeRecognizer {
     private static func closesSecondLoop(_ ink: [Point], offsets: [Double], maximumTravel: Double) -> Bool {
         // A circle encloses the most area for its travel.
         guard let length = offsets.last, length >= 12 * .pi, maximumTravel >= 12 * .pi else { return false }
-        // About 1 pt apart however long the ink, so a small loop beside a long outline is judged
-        // as it is on its own. Up to 512 samples this is the whole check.
+        // About 1 pt apart, so a small loop beside a long outline is judged as it is on its own.
+        // Past 65,536 pt of travel the cap spreads samples wider. Up to 512 samples this is the
+        // whole check.
         let count = Int(min(65_536, ceil(length)))
         guard count > 512 else {
             return returnsAroundSecondLoop(ink, offsets: offsets, length: length, count: count,

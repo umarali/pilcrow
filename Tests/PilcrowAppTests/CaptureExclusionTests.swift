@@ -1,4 +1,5 @@
 import AppKit
+import PilcrowCore
 import XCTest
 @testable import PilcrowApp
 
@@ -141,6 +142,73 @@ final class CaptionHoldTests: XCTestCase {
         XCTAssertFalse(panel.isVisible)
         release()
         panel.close()
+    }
+}
+
+/// The production still path with ScreenCaptureKit and the screens faked: no window is shown
+/// and no screenshot is taken.
+@MainActor
+final class FallbackStillTests: XCTestCase {
+    private let frame = Frame(id: UUID(), displayID: 7, boundsInPoints: Size(width: 400, height: 300))
+
+    private func source(_ exclusion: CaptureExclusion, shot: @escaping @MainActor () -> Void) -> StillSource {
+        StillSource(
+            hasAccess: { true },
+            list: { _ in
+                .init(exclusion: exclusion) { size, scale in
+                    shot()
+                    return try XCTUnwrap(Self.image(width: Int(size.width * scale), height: Int(size.height * scale)))
+                }
+            },
+            screen: { _ in (CGSize(width: 400, height: 300), 2) })
+    }
+
+    private func capture(_ exclusion: CaptureExclusion, caption: FakeCaption,
+                         shot: @escaping @MainActor () -> Void) async -> CaptureOutcome? {
+        var outcome: CaptureOutcome?
+        let task = CaptureTask(frame: frame, scale: 2, caption: caption,
+                               source: source(exclusion, shot: shot)) { outcome = $0 }
+        await task.wait()
+        return outcome
+    }
+
+    /// The caption is missing from the inventory, so it is hidden while the still is taken.
+    func testCaptionMissingFromTheInventoryIsHiddenDuringTheStill() async {
+        let caption = FakeCaption()
+        var holdsAtShot: Int?
+        let outcome = await capture(CaptureExclusion(windows: [10, 11], holdsCaption: true), caption: caption) {
+            holdsAtShot = caption.holds
+        }
+        XCTAssertEqual(holdsAtShot, 1, "The caption is hidden when the still is taken")
+        guard case .image(let image, _) = outcome else { return XCTFail("No still") }
+        XCTAssertEqual(image.width, 800)
+        XCTAssertEqual(caption.holds, 0, "Resolving the capture shows the caption again")
+    }
+
+    func testListedCaptionIsNotHidden() async {
+        let caption = FakeCaption()
+        var shots = 0
+        let outcome = await capture(CaptureExclusion(windows: [10, 11, 12]), caption: caption) { shots += 1 }
+        XCTAssertEqual(shots, 1)
+        guard case .image = outcome else { return XCTFail("No still") }
+        XCTAssertEqual(caption.requests, 0)
+    }
+
+    func testVisiblePilcrowWindowMissingFromTheInventoryTakesNoStill() async {
+        let caption = FakeCaption()
+        var shots = 0
+        let outcome = await capture(CaptureExclusion(windows: [11, 12], missesVisibleWindow: true),
+                                    caption: caption) { shots += 1 }
+        XCTAssertEqual(shots, 0)
+        guard case .failed(let failure) = outcome else { return XCTFail("Took a still") }
+        XCTAssertEqual(failure, .unavailable)
+        XCTAssertEqual(caption.requests, 0)
+    }
+
+    private static func image(width: Int, height: Int) -> CGImage? {
+        CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                  space: CGColorSpaceCreateDeviceRGB(),
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.makeImage()
     }
 }
 
