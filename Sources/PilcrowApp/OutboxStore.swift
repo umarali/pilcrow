@@ -88,11 +88,13 @@ struct Leftovers: Equatable, Sendable {
 }
 
 /// Whether Review may show a capture. Busy is temporary contention, such as another Pilcrow
-/// checking the folder; the capture stays and Review can be tried again.
+/// checking the folder; the capture stays and Review can be tried again. Failed is a folder this
+/// Pilcrow can't open, such as one without read permission; the capture stays too.
 enum ReviewHold: Equatable, Sendable {
     case held
     case gone
     case busy
+    case failed
 }
 
 /// Only the App calls this store. An injectable root also allows disposable
@@ -140,7 +142,8 @@ actor OutboxStore {
     /// already removed or, for a first hold, past 24 hours; a hold taken earlier keeps it past
     /// that. Without `requireItem`, a capture with no reachable outbox folder, such as a recovery
     /// copy while the outbox is missing or not a folder, is held too, and a send that publishes
-    /// it later takes the new folder's lock.
+    /// it later takes the new folder's lock. So is one whose unpublished outbox folder can't be
+    /// opened: the recovery copy has the files, and only a send that publishes reports the outbox.
     func hold(_ id: UUID, requireItem: Bool = true, now: Date = Date()) -> ReviewHold {
         if let hold = held[id] {
             held[id] = (hold.count + 1, hold.descriptor)
@@ -154,14 +157,18 @@ actor OutboxStore {
                 held[id] = (1, nil)
                 return .held
             }
-            return [ENOENT, ENOTDIR].contains(error) ? .gone : .busy
+            return [ENOENT, ENOTDIR].contains(error) ? .gone : .failed
         }
         guard now.timeIntervalSince(FolderLock.created(info)) <= DeliveryText.retention else { return .gone }
         switch FolderLock.acquire(item, opened: holdOpened) {
         case .locked(let descriptor):
             held[id] = (1, descriptor)
             return .held
-        case .busy, .failed: return .busy
+        case .busy: return .busy
+        case .failed:
+            guard !requireItem else { return .failed }
+            held[id] = (1, nil)
+            return .held
         case .skipped:
             guard !requireItem else { return .gone }
             held[id] = (1, nil)
@@ -267,11 +274,13 @@ actor OutboxStore {
         try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
     }
 
-    /// Unpublish while holding the item lock until filesystem deletion completes.
+    /// Unpublish while holding the item lock until filesystem deletion completes. No item to
+    /// unpublish when it is missing or the outbox is not a folder, as for a recovery copy while
+    /// Outbox is a file. Any other lookup failure may hide a published copy, so it throws.
     @discardableResult
     func beginDiscard(_ id: UUID) throws -> Bool {
         var info = stat()
-        if lstat(folder(for: id).path, &info) != 0, errno == ENOENT { return false }
+        if lstat(folder(for: id).path, &info) != 0, [ENOENT, ENOTDIR].contains(errno) { return false }
         try validateParents()
         guard let rootDescriptor = lockDirectory(root) else { throw DeliveryFailure("Couldn’t discard capture") }
         defer { close(rootDescriptor) }

@@ -304,6 +304,94 @@ final class ReviewAndClearTests: XCTestCase {
         }
     }
 
+    // MARK: Recovery copies: Discard and unreadable items
+
+    /// A recovery copy whose frame exists only in the recovery folder, not yet published.
+    @MainActor
+    private func recoveryCopy(_ id: UUID = UUID(), store: OutboxStore, exports: ExportStore,
+                              finishedAt: Date = Date()) async throws -> FinishedCapture {
+        let bytes = Data("synthetic".utf8)
+        let original = approval(id, folder: store.folder(for: id), finishedAt: finishedAt,
+                                attachments: [.init(name: "frame-1.png", kind: .frame)], imageData: [bytes])
+        let recovered = try await exports.recover(original)
+        return FinishedCapture(approval: recovered, outbox: store, exports: exports, shellPath: "/bin/zsh", published: false)
+    }
+
+    /// The documented recovery setup, a regular file named Outbox, has no outbox item to
+    /// unpublish. Discard deletes the recovery copy instead of rolling back.
+    @MainActor
+    func testDiscardRemovesARecoveryCopyWhileOutboxIsAFile() async throws {
+        try FileManager.default.createDirectory(at: root.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: root)
+        let store = OutboxStore(root: root)
+        let exports = ExportStore(temporary: scratch)
+        let capture = try await recoveryCopy(store: store, exports: exports)
+        let message = capture.approval.folder.appendingPathComponent("message-for-agent.md")
+        XCTAssertTrue(exists(message))
+        try await capture.discard()
+        try await capture.finishDiscard()
+        XCTAssertFalse(exists(capture.approval.folder))
+        let left = try FileManager.default.contentsOfDirectory(atPath: scratch.path).filter { $0.contains("pilcrow-recovery-") }
+        XCTAssertEqual(left, [], "The staged recovery copy is deleted too")
+    }
+
+    /// An outbox Discard can't search may still hold a published copy, so Discard fails and the
+    /// recovery copy stays for another try.
+    @MainActor
+    func testDiscardKeepsARecoveryCopyWhenTheOutboxCantBeSearched() async throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = OutboxStore(root: root)
+        let exports = ExportStore(temporary: scratch)
+        let capture = try await recoveryCopy(store: store, exports: exports)
+        XCTAssertEqual(chmod(root.path, 0), 0)
+        defer { chmod(root.path, 0o700) }
+        do {
+            try await capture.discard()
+            XCTFail("Discard can't tell whether the outbox still has this capture")
+        } catch {}
+        XCTAssertTrue(exists(capture.approval.folder.appendingPathComponent("message-for-agent.md")))
+        XCTAssertFalse(capture.isDiscarded)
+    }
+
+    /// An unpublished outbox item this Pilcrow can't open isn't another Pilcrow's lock. Review
+    /// opens on the intact recovery copy, and only a send that publishes reports the outbox.
+    @MainActor
+    func testAnUnreadableOutboxItemLeavesRecoveryReviewOpen() async throws {
+        let store = OutboxStore(root: root)
+        let exports = ExportStore(temporary: scratch)
+        let id = UUID()
+        _ = try await store.prepare(id)
+        await store.releaseExport(id)
+        let item = store.folder(for: id)
+        XCTAssertEqual(chmod(item.path, 0), 0)
+        defer { chmod(item.path, 0o700) }
+        let capture = try await recoveryCopy(id, store: store, exports: exports)
+        let (delegate, result, previews) = delegate(outbox: store, exports: exports)
+        delegate.finishedCapture = capture
+        await delegate.review(capture)?.value
+        XCTAssertEqual(previews.shown.map(\.shown), [1], "The recovery copy is intact; Review opens")
+        XCTAssertNotEqual(result.title, "Capture busy. Try again.")
+        do {
+            _ = try await capture.send(to: .clipboard, project: nil)
+            XCTFail("Publishing into an unreadable item must fail")
+        } catch {}
+        XCTAssertTrue(exists(capture.approval.folder.appendingPathComponent("message-for-agent.md")))
+        previews.shown.first?.cancel()
+    }
+
+    /// A published capture this Pilcrow can't open says so instead of "busy".
+    @MainActor
+    func testAnUnreadableOutboxCaptureIsNotBusy() async throws {
+        let store = OutboxStore(root: root)
+        let exports = ExportStore(temporary: scratch)
+        let capture = try await published(in: store, exports: exports)
+        XCTAssertEqual(chmod(capture.approval.folder.path, 0), 0)
+        defer { chmod(capture.approval.folder.path, 0o700) }
+        let held = await capture.hold()
+        XCTAssertNotEqual(held, .busy)
+        XCTAssertNotEqual(held, .held)
+    }
+
     // MARK: Send hands off after an off-main lookup
 
     /// Review's send resolves the terminal off the main thread, then hands the script to it.

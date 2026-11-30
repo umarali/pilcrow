@@ -398,6 +398,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .busy:
                 showResult("Capture busy. Try again.")
                 return
+            case .failed:
+                showResult("Couldn’t open capture")
+                return
             }
             // The hourly pass may have let go of this capture while the stores worked.
             guard canReview(capture), preview == nil else {
