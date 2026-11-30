@@ -230,9 +230,10 @@ final class VoiceNarration {
 
     private static let preparationLimit: Duration = .seconds(10)
 
-    /// Warm-ups the caller gave up on whose work has not returned yet. Speech can ignore both
-    /// cancellation and shutdown, so each one may hold its segment for good. Once `limit` are
-    /// outstanding, preparation fails at once instead of leaving another worker suspended.
+    /// Warm-ups the caller gave up on whose work, or the shutdown it asked for, has not returned
+    /// yet. Speech can ignore both cancellation and shutdown, so each one may hold its segment for
+    /// good. Once `limit` are outstanding, preparation fails at once instead of leaving another
+    /// worker or shutdown suspended.
     @MainActor
     final class AbandonedPreparations {
         static let shared = AbandonedPreparations(limit: 2)
@@ -250,6 +251,8 @@ final class VoiceNarration {
         /// Set while the analyzer prepares, so giving up can ask it to shut down.
         var shutdown: (@MainActor () async -> Void)?
         private var abandoned: AbandonedPreparations?
+        /// After giving up: the worker, plus the shutdown it asked for, that haven't returned.
+        private var running = 0
 
         /// Returns false once an earlier outcome has resumed the caller.
         @discardableResult
@@ -261,20 +264,36 @@ final class VoiceNarration {
         }
 
         /// Ends the caller's wait while the work still runs. Asks a preparing analyzer to shut down
-        /// on its own task, since the suspended worker can't, and counts the work until it returns.
+        /// on its own task, since the suspended worker can't, and counts the work until both the
+        /// worker and that shutdown have returned. A shutdown can end the preparation and then
+        /// hang itself.
         func giveUp(with error: Error, counting ledger: AbandonedPreparations) -> Bool {
             guard resume(with: .failure(error)) else { return false }
             worker?.cancel()
             abandoned = ledger
             ledger.outstanding += 1
-            if let shutdown { Task { await shutdown() } }
+            running = 1
+            if let shutdown {
+                running += 1
+                Task {
+                    await shutdown()
+                    self.ended()
+                }
+            }
             return true
         }
 
         func workEnded() {
             shutdown = nil
-            abandoned?.outstanding -= 1
-            abandoned = nil
+            ended()
+        }
+
+        private func ended() {
+            guard let abandoned else { return }
+            running -= 1
+            guard running == 0 else { return }
+            abandoned.outstanding -= 1
+            self.abandoned = nil
         }
     }
 
