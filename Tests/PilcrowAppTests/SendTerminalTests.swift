@@ -57,13 +57,15 @@ final class SendTerminalTests: XCTestCase {
     }
 
     /// Ghostty before 1.3.0 types the script path unquoted, and the outbox path has a space.
+    /// Tip builds report a short commit hash, which says nothing about the version.
     func testGhosttyBefore1_3FallsBackToTerminal() {
         let ghostty = URL(fileURLWithPath: "/Applications/Ghostty.app")
         for version in ["1.3.0", "1.3.1", "1.10.0", "2.0", "1.3.0-main+abc123"] {
             let lookup = apps(defaultApp: ghostty, identifier: "com.mitchellh.ghostty", version: version)
             XCTAssertEqual(SendTerminal.application(for: script, in: lookup), ghostty, version)
         }
-        for version in ["1.2.3", "1.2.0", "1.1.3", "1.0.0", "0.9", "", "tip", nil] as [String?] {
+        for version in ["1.2.3", "1.2.0", "1.1.3", "1.0.0", "0.9", "", "tip", "9c2f1ab",
+                        "1234567", "1a2b3c4", "abc1234", "1.2.3x", "1..3"] as [String?] + [nil] {
             let lookup = apps(defaultApp: ghostty, identifier: "com.mitchellh.ghostty", version: version)
             XCTAssertEqual(SendTerminal.application(for: script, in: lookup), terminal, version ?? "no version")
         }

@@ -151,10 +151,13 @@ enum SendTerminal {
         return apps.urlForApplication(withBundleIdentifier: terminal)
     }
 
-    /// The leading numbers of a version such as "1.3.0-main+abc", padded to three; none for "tip".
+    /// The numbers of a version such as "1.3.0-main+abc", padded to three. None unless the part
+    /// before any "-" or "+" is dotted numbers, so a Ghostty tip build's commit hash has none.
     private static func version(_ text: String?) -> [Int] {
-        let numbers = (text ?? "").prefix { $0.isNumber || $0 == "." }.split(separator: ".").compactMap { Int($0) }
-        return numbers.isEmpty ? [] : numbers + Array(repeating: 0, count: max(0, 3 - numbers.count))
+        let parts = (text ?? "").prefix { $0 != "-" && $0 != "+" }.split(separator: ".", omittingEmptySubsequences: false)
+        let numbers = parts.compactMap { Int($0) }
+        guard parts.count > 1, numbers.count == parts.count else { return [] }
+        return numbers + Array(repeating: 0, count: max(0, 3 - numbers.count))
     }
 }
 

@@ -119,9 +119,11 @@ final class FinishedCapture {
 }
 
 extension NSWorkspace: AppLookup {
+    /// Reads Info.plist on each send: `Bundle(url:)` caches it, and the app may update while Pilcrow runs.
     func bundle(ofApplicationAt url: URL) -> AppBundle? {
-        guard let bundle = Bundle(url: url), let identifier = bundle.bundleIdentifier else { return nil }
-        return AppBundle(identifier: identifier, version: bundle.infoDictionary?["CFBundleShortVersionString"] as? String)
+        guard let info = NSDictionary(contentsOf: url.appendingPathComponent("Contents/Info.plist")),
+              let identifier = info["CFBundleIdentifier"] as? String else { return nil }
+        return AppBundle(identifier: identifier, version: info["CFBundleShortVersionString"] as? String)
     }
 }
 
