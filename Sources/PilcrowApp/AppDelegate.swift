@@ -324,7 +324,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func showHUD(_ capture: FinishedCapture, copied: Bool, saveFailed: Bool, successNotice: UUID?) {
         hud?.dismiss()
-        let hud = FinishHUD(capture: capture, copied: copied, saveFailed: saveFailed,
+        let hud = FinishHUD(capture: capture, copied: copied, saveFailed: saveFailed, colour: colour,
             review: { [weak self] in self?.review(capture) },
             didDismiss: { [weak self] in
                 if let successNotice { self?.expireResult(successNotice) }
