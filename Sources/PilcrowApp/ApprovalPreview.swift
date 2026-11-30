@@ -136,9 +136,10 @@ final class ApprovalPreview: NSObject, NSWindowDelegate, NSToolbarDelegate, Revi
                     image.image = NSImage(cgImage: cgImage, size: .zero)
                     image.imageScaling = .scaleProportionallyUpOrDown
                     image.setAccessibilityLabel("Mark \(mark.number)")
+                    // Join the stack first: AppKit refuses a constraint between views in different hierarchies.
+                    tile.addArrangedSubview(image)
                     image.widthAnchor.constraint(equalTo: tile.widthAnchor).isActive = true
                     image.heightAnchor.constraint(equalToConstant: 220).isActive = true
-                    tile.addArrangedSubview(image)
                 } else {
                     let missing = NSTextField(labelWithString: "Screenshot unavailable")
                     missing.textColor = .secondaryLabelColor
@@ -148,8 +149,8 @@ final class ApprovalPreview: NSObject, NSWindowDelegate, NSToolbarDelegate, Revi
                     let words = NSTextField(wrappingLabelWithString: mark.words)
                     words.font = .systemFont(ofSize: 15)
                     words.isSelectable = true
-                    words.widthAnchor.constraint(equalTo: tile.widthAnchor).isActive = true
                     tile.addArrangedSubview(words)
+                    words.widthAnchor.constraint(equalTo: tile.widthAnchor).isActive = true
                 }
                 row.addArrangedSubview(tile)
             }
@@ -161,8 +162,8 @@ final class ApprovalPreview: NSObject, NSWindowDelegate, NSToolbarDelegate, Revi
             let words = NSTextField(wrappingLabelWithString: capture.approval.spokenSummary)
             words.font = .systemFont(ofSize: 17)
             words.isSelectable = true
-            words.widthAnchor.constraint(equalTo: crops.widthAnchor).isActive = true
             crops.addArrangedSubview(words)
+            words.widthAnchor.constraint(equalTo: crops.widthAnchor).isActive = true
         }
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
