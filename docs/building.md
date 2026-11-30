@@ -109,8 +109,9 @@ workflow never prints secret values.
 
 3. Follow the **Release** run in the Actions tab. When it passes, it leaves a
    draft release on the repository's **Releases** page.
-4. Download the zip from the draft and check it, as described below. Edit the
-   notes if you want, then choose **Publish release**.
+4. Download the zip from the draft and check it, as described below and in
+   [Manual testing](manual-testing.md#release). Edit the notes if you want,
+   then choose **Publish release**.
 
 If a run fails before it creates the draft, fix the cause and re-run it from
 the Actions tab. A re-run stops if a release for the tag already exists, so
