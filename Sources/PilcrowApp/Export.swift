@@ -102,6 +102,17 @@ actor ExportStore {
         return removedAll
     }
 
+    /// The Settings footer reads metadata only, with the same name and lock policy as Clear.
+    func hasRecoveryCopies() -> Bool {
+        if !folders.isEmpty { return true }
+        guard let candidates = try? files.contentsOfDirectory(at: temporary, includingPropertiesForKeys: nil) else { return false }
+        return candidates.contains { folder in
+            guard Self.expires(folder.lastPathComponent) != nil, let descriptor = lockOwnedDirectory(folder) else { return false }
+            close(descriptor)
+            return true
+        }
+    }
+
     /// Recovery copies expire. Older temporary exports and interrupted discards go at once.
     private static func expires(_ name: String) -> Bool? {
         for (prefix, expires) in [("pilcrow-recovery-", true), (".discarded-pilcrow-recovery-", false), ("pilcrow-", false)] {

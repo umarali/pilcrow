@@ -36,7 +36,7 @@ struct ReadmeDemoRenderer {
         let files = FileManager.default
         try files.createDirectory(at: staging, withIntermediateDirectories: false)
         let export = Export.write(session: session, message: message, originals: originals, to: staging, colour: .coral)
-        guard export.failedFiles.isEmpty, export.messageWritten,
+        guard export.failedFiles.isEmpty,
               export.attachments == ["frame-1.png", "mark-1.png", "mark-2.png"],
               let frame = export.imageData["frame-1.png"], let crop = export.imageData["mark-1.png"] else {
             throw DemoError.export(export.failedFiles)

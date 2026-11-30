@@ -213,4 +213,40 @@ final class StorageTests: XCTestCase {
         XCTAssertFalse(exists(otherRun))
         XCTAssertTrue(exists(locked))
     }
+
+    /// A recovery copy exists because the outbox save failed, so Settings offers Clear
+    /// for recovery copies even when the outbox is empty or missing.
+    func testSettingsOffersClearForRecoveryCopies() async throws {
+        let exports = ExportStore(temporary: scratch)
+        var has = await exports.hasRecoveryCopies()
+        XCTAssertFalse(has)
+
+        _ = try folder("pilcrow-recovery-notes")
+        let target = try folder("target")
+        try FileManager.default.createSymbolicLink(at: scratch.appendingPathComponent("pilcrow-recovery-" + UUID().uuidString),
+                                                   withDestinationURL: target)
+        has = await exports.hasRecoveryCopies()
+        XCTAssertFalse(has, "Clear leaves other names and symlinks alone")
+
+        let own = try await exports.prepare()
+        await exports.retain(own)
+        has = await exports.hasRecoveryCopies()
+        XCTAssertTrue(has, "This run's copy")
+        await exports.removeStale(clearAll: true)
+        has = await exports.hasRecoveryCopies()
+        XCTAssertFalse(has)
+
+        let leftover = try folder("pilcrow-recovery-" + UUID().uuidString)
+        has = await exports.hasRecoveryCopies()
+        XCTAssertTrue(has, "A copy from an earlier run")
+
+        // Another running Pilcrow keeps its own copy locked, and Clear skips it.
+        let descriptor = open(leftover.path, O_RDONLY | O_DIRECTORY)
+        XCTAssertGreaterThanOrEqual(descriptor, 0)
+        XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
+        defer { close(descriptor) }
+        has = await exports.hasRecoveryCopies()
+        XCTAssertFalse(has)
+        XCTAssertTrue(exists(leftover), "Asking never removes anything")
+    }
 }

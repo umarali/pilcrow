@@ -197,7 +197,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func presentSettings() {
         if settings == nil {
             settings = SettingsWindow(hotKeys: hotKeys, recorder: recorder, permissions: permissions,
-                outbox: outbox, colour: colour, canClear: { [weak self] in self?.canClearCaptures == true },
+                outbox: outbox, exports: exports, colour: colour, canClear: { [weak self] in self?.canClearCaptures == true },
                 clear: { [weak self] in self?.clearSentCaptures() },
                 colourChanged: { [weak self] colour in
                     guard let self else { return }
@@ -316,6 +316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         await exports.removeStale(keeping: held?.approval.folder)
         // Forget a last capture this pass removed, so Review never opens without its files.
+        // `held` is read before the awaits: Review opened in those milliseconds can lose its files.
         guard let last, lastWasStored, !(await last.isStored()),
               finishedCapture === last, preview?.capture !== last else { return }
         finishedCapture = nil
@@ -436,14 +437,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         preview?.cancel()
         Task {
             defer { clearingSent = false; settings?.refreshCaptures() }
-            do {
-                // Review is closed, so no recovery copy is held either.
-                let recoveryCleared = await exports.removeStale(clearAll: true)
-                try await outbox.prune(clearAll: true)
-                guard recoveryCleared else { throw DeliveryFailure("Couldn’t clear some recent captures") }
+            // Review is closed, so no recovery copy is held either.
+            let recoveryCleared = await exports.removeStale(clearAll: true)
+            let outboxCleared = (try? await outbox.prune(clearAll: true)) != nil
+            if recoveryCleared && outboxCleared {
                 finishedCapture = nil
                 showResult("Cleared recent captures")
-            } catch { showResult("Couldn’t clear some recent captures") }
+                return
+            }
+            // Even a partial Clear may have removed the last capture's files.
+            if let last = finishedCapture, !(await last.isStored()), finishedCapture === last { finishedCapture = nil }
+            showResult("Couldn’t clear some recent captures")
         }
     }
 

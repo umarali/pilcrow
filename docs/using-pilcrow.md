@@ -83,7 +83,7 @@ Esc or ⌘W closes Review and hides Pilcrow. Review only holds the last capture 
 - **Agent setup.** Copy the one-line command that lets Claude Code or Codex fetch captures over MCP. See [Agents](agents.md).
 - **Colour.** Choose from seven colours for ink, badges and the active menu bar icon. Ink keeps a thin white halo so it stays readable on any background.
 - **Permissions.** When Screen Recording or the microphone is off, a card above the steps shows a button to fix it. When both are on, a green check shows at the bottom.
-- **Captures.** **Show** opens the outbox folder. **Clear** deletes every capture now, but leaves the clipboard alone.
+- **Captures.** **Show** opens the outbox folder. **Clear** deletes every capture now, recovery copies included, but leaves the clipboard alone.
 
 ## Troubleshooting
 
