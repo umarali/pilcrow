@@ -61,6 +61,11 @@ Use a signed build from [Building Pilcrow](building.md). Prepare a disposable do
 - [ ] Copy unrelated text after Finish, then Discard from Review. The capture should disappear from Review and the outbox. The newer clipboard contents should survive.
 - [ ] With Pilcrow running, set a disposable outbox capture's folder creation date back more than a day (`SetFile -d "$(date -v-2d '+%m/%d/%Y %H:%M:%S')" <folder>`). Within an hour, with no relaunch, Finish or send, it should disappear. Backdate the capture open in Review the same way. It should stay while Review is open and go on the next hourly pass after you close Review. **Review last capture…** should then be unavailable.
 - [ ] Backdate a leftover `pilcrow-recovery-<id>` folder in `$TMPDIR` by more than a day the same way, and relaunch Pilcrow. It should be gone after launch, and a recent one should remain.
+- [ ] Backdate the last capture's folder by more than a day without opening Review, then choose **Review last capture…** before the hourly pass. Expect Review to stay closed and the ¶ menu to say **Capture no longer available**, with **Review last capture…** then unavailable.
+- [ ] If you run two Pilcrow builds at once, such as a release and a development build, open a backdated capture in one build's Review, then quit and relaunch the other so its launch pass runs. The capture should stay in the outbox, and Copy and Show in Finder should still find its files.
+- [ ] Hover over a receipt so it stays, then choose **Settings → Clear**. The receipt should close at once.
+- [ ] Make the outbox unavailable (as in the Settings check below), Finish a disposable capture and keep Review open. Restore the outbox and send to a CLI. In the new outbox folder, `manifest.json`'s `createdAt` should be the original Finish time, not the send time.
+- [ ] In `$TMPDIR`, make a disposable `pilcrow-recovery-<UUID>` folder holding a dummy file, run `chmod 000` on it, then choose **Settings → Clear**. Expect **Couldn’t clear some recent captures** and Clear still available. Run `chmod 700` on it and Clear again; it should go.
 
 ## Voice
 
