@@ -5,7 +5,7 @@ import XCTest
 /// Stands in for LaunchServices: no real defaults are read or changed.
 private final class FakeApps: AppLookup {
     var handler: URL?
-    var identifiers: [URL: String] = [:]
+    var bundles: [URL: AppBundle] = [:]
     var installed: [String: URL] = [:]
     private(set) var askedToOpen: [URL] = []
 
@@ -16,18 +16,18 @@ private final class FakeApps: AppLookup {
 
     func urlForApplication(withBundleIdentifier bundleIdentifier: String) -> URL? { installed[bundleIdentifier] }
 
-    func bundleIdentifier(ofApplicationAt url: URL) -> String? { identifiers[url] }
+    func bundle(ofApplicationAt url: URL) -> AppBundle? { bundles[url] }
 }
 
 final class SendTerminalTests: XCTestCase {
     private let script = URL(fileURLWithPath: "/Users/me/Library/Application Support/Pilcrow/Outbox/ID/send.command")
     private let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")
 
-    private func apps(defaultApp: URL?, identifier: String?) -> FakeApps {
+    private func apps(defaultApp: URL?, identifier: String?, version: String? = "1.3.0") -> FakeApps {
         let apps = FakeApps()
         apps.installed["com.apple.Terminal"] = terminal
         apps.handler = defaultApp
-        if let defaultApp, let identifier { apps.identifiers[defaultApp] = identifier }
+        if let defaultApp, let identifier { apps.bundles[defaultApp] = AppBundle(identifier: identifier, version: version) }
         return apps
     }
 
@@ -56,6 +56,25 @@ final class SendTerminalTests: XCTestCase {
         }
     }
 
+    /// Ghostty before 1.3.0 types the script path unquoted, and the outbox path has a space.
+    func testGhosttyBefore1_3FallsBackToTerminal() {
+        let ghostty = URL(fileURLWithPath: "/Applications/Ghostty.app")
+        for version in ["1.3.0", "1.3.1", "1.10.0", "2.0", "1.3.0-main+abc123"] {
+            let lookup = apps(defaultApp: ghostty, identifier: "com.mitchellh.ghostty", version: version)
+            XCTAssertEqual(SendTerminal.application(for: script, in: lookup), ghostty, version)
+        }
+        for version in ["1.2.3", "1.2.0", "1.1.3", "1.0.0", "0.9", "", "tip", nil] as [String?] {
+            let lookup = apps(defaultApp: ghostty, identifier: "com.mitchellh.ghostty", version: version)
+            XCTAssertEqual(SendTerminal.application(for: script, in: lookup), terminal, version ?? "no version")
+        }
+    }
+
+    func testVersionDoesNotMatterForOtherTerminals() {
+        let iTerm = URL(fileURLWithPath: "/Applications/iTerm.app")
+        let lookup = apps(defaultApp: iTerm, identifier: "com.googlecode.iterm2", version: nil)
+        XCTAssertEqual(SendTerminal.application(for: script, in: lookup), iTerm)
+    }
+
     func testNoDefaultHandlerOrUnreadableBundleFallsBackToTerminal() {
         XCTAssertEqual(SendTerminal.application(for: script, in: apps(defaultApp: nil, identifier: nil)), terminal)
         let unreadable = apps(defaultApp: URL(fileURLWithPath: "/Applications/Gone.app"), identifier: nil)
@@ -72,9 +91,12 @@ final class SendTerminalTests: XCTestCase {
         XCTAssertEqual(SendTerminal.application(for: script, in: withoutTerminal), iTerm)
     }
 
-    func testWorkspaceReadsBundleIdentifierFromTheAppOnDisk() {
-        XCTAssertEqual(NSWorkspace.shared.bundleIdentifier(ofApplicationAt: terminal), "com.apple.Terminal")
-        XCTAssertNil(NSWorkspace.shared.bundleIdentifier(ofApplicationAt: URL(fileURLWithPath: "/nonexistent/None.app")))
+    func testWorkspaceReadsBundleFromTheAppOnDisk() throws {
+        let bundle = try XCTUnwrap(NSWorkspace.shared.bundle(ofApplicationAt: terminal))
+        XCTAssertEqual(bundle.identifier, "com.apple.Terminal")
+        XCTAssertEqual(bundle.version, Bundle(url: terminal)?.infoDictionary?["CFBundleShortVersionString"] as? String)
+        XCTAssertNotNil(bundle.version)
+        XCTAssertNil(NSWorkspace.shared.bundle(ofApplicationAt: URL(fileURLWithPath: "/nonexistent/None.app")))
     }
 
     /// Any terminal runs the same script, so the project path keeps its quoting.

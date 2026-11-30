@@ -69,7 +69,7 @@ Outbox/
 ```
 
 - **Clipboard and HUD.** On Finish the app copies text with absolute image paths and image file URLs. The HUD reports the copy result. If publication fails, the app keeps available files for Copy and Show in Finder from Review, using a temporary recovery folder when possible.
-- **Review.** Open it from the HUD or ¶ menu. It shows the saved crops and words and offers Copy, Claude Code, Codex, Show in Finder and Discard. Claude Code and Codex sends use the chosen project folder and reuse the capture. They open `send.command` with the default app for `.command` files when that is Terminal, iTerm2, Ghostty or Warp, and with Terminal otherwise. A successful handoff means that app accepted the command file.
+- **Review.** Open it from the HUD or ¶ menu. It shows the saved crops and words and offers Copy, Claude Code, Codex, Show in Finder and Discard. Claude Code and Codex sends use the chosen project folder and reuse the capture. They open `send.command` with the default app for `.command` files when that is Terminal, iTerm2, Ghostty 1.3 or later, or Warp, and with Terminal otherwise. A successful handoff means that app accepted the command file.
 - **MCP.** A configured client can fetch any valid published capture from the last 24 hours, regardless of the manifest destination. The server reads safe image attachments and message text through `pilcrow_latest`, `pilcrow_list` and `pilcrow_get`. Diagnostic JSON stays out of the manifest and handoff. The app prunes expired items on launch, after Finish and around secondary sends.
 
 ## Replay a recognizer miss

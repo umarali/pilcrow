@@ -59,10 +59,10 @@ Pilcrow finds `claude` or `codex` on your login shell's `PATH` and runs that exe
 
 ### Which terminal
 
-Pilcrow writes the send as `send.command` in the capture folder and opens it with the app your Mac opens `.command` files with, if that app is Terminal, iTerm2, Ghostty or Warp. If it's anything else, such as an editor, Pilcrow uses Terminal. To change the app, select any `.command` file in Finder, such as `send.command` in a capture you've sent, choose **File → Get Info**, pick the app under **Open with** and click **Change All**.
+Pilcrow writes the send as `send.command` in the capture folder and opens it with the app your Mac opens `.command` files with, if that app is Terminal, iTerm2, Ghostty 1.3 or later, or Warp. If it's anything else, such as an editor or an older Ghostty, Pilcrow uses Terminal. To change the app, select any `.command` file in Finder, such as `send.command` in a capture you've sent, choose **File → Get Info**, pick the app under **Open with** and click **Change All**.
 
 - **iTerm2** asks "OK to run …?" first. You can turn the question off in that dialog.
-- **Ghostty** asks "Allow Ghostty to execute …?" every time.
+- **Ghostty** asks "Allow Ghostty to execute …?" every time. Versions before 1.3 type the script's path without quotes, and the path contains a space, so Pilcrow uses Terminal for them.
 - **Warp** runs the script straight away. Some Warp builds from April and early May 2026 open it in Warp's editor instead; update Warp if that happens.
 
 Pilcrow can only tell that the terminal accepted the script, not whether you allowed it to run or the agent read the message.

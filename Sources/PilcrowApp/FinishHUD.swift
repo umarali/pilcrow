@@ -119,7 +119,10 @@ final class FinishedCapture {
 }
 
 extension NSWorkspace: AppLookup {
-    func bundleIdentifier(ofApplicationAt url: URL) -> String? { Bundle(url: url)?.bundleIdentifier }
+    func bundle(ofApplicationAt url: URL) -> AppBundle? {
+        guard let bundle = Bundle(url: url), let identifier = bundle.bundleIdentifier else { return nil }
+        return AppBundle(identifier: identifier, version: bundle.infoDictionary?["CFBundleShortVersionString"] as? String)
+    }
 }
 
 private final class ReceiptView: NSVisualEffectView {

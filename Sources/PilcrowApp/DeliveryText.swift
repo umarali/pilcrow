@@ -121,24 +121,40 @@ struct ApprovalExport: Sendable {
 protocol AppLookup {
     func urlForApplication(toOpen url: URL) -> URL?
     func urlForApplication(withBundleIdentifier bundleIdentifier: String) -> URL?
-    func bundleIdentifier(ofApplicationAt url: URL) -> String?
+    func bundle(ofApplicationAt url: URL) -> AppBundle?
+}
+
+struct AppBundle: Equatable {
+    let identifier: String
+    /// `CFBundleShortVersionString`, if the app has one.
+    let version: String?
 }
 
 /// A Review send opens `send.command` with the app the person opens `.command` files with,
 /// if that app is a terminal known to run them. Anything else, such as an editor, gets Terminal.
 enum SendTerminal {
     static let terminal = "com.apple.Terminal"
+    /// Bundle identifier to the lowest version that works; empty for any version.
     /// Each types the quoted script path into a new shell. iTerm2 and Ghostty ask first.
+    /// Ghostty before 1.3.0 types the path unquoted, which breaks on "Application Support".
     /// Warp builds from April to early May 2026 open the script in Warp's editor instead.
-    static let runners: Set<String> = [terminal, "com.googlecode.iterm2", "com.mitchellh.ghostty",
-                                       "dev.warp.Warp-Stable", "dev.warp.Warp-Preview"]
+    static let runners: [String: [Int]] = [terminal: [], "com.googlecode.iterm2": [],
+                                           "com.mitchellh.ghostty": [1, 3, 0],
+                                           "dev.warp.Warp-Stable": [], "dev.warp.Warp-Preview": []]
 
     static func application(for script: URL, in apps: AppLookup) -> URL? {
         if let handler = apps.urlForApplication(toOpen: script),
-           let identifier = apps.bundleIdentifier(ofApplicationAt: handler), runners.contains(identifier) {
+           let bundle = apps.bundle(ofApplicationAt: handler), let minimum = runners[bundle.identifier],
+           !version(bundle.version).lexicographicallyPrecedes(minimum) {
             return handler
         }
         return apps.urlForApplication(withBundleIdentifier: terminal)
+    }
+
+    /// The leading numbers of a version such as "1.3.0-main+abc", padded to three; none for "tip".
+    private static func version(_ text: String?) -> [Int] {
+        let numbers = (text ?? "").prefix { $0.isNumber || $0 == "." }.split(separator: ".").compactMap { Int($0) }
+        return numbers.isEmpty ? [] : numbers + Array(repeating: 0, count: max(0, 3 - numbers.count))
     }
 }
 

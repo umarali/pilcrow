@@ -69,7 +69,7 @@ Click the receipt, or choose **Review last capture…** from the menu, to open *
 | Action | What it does |
 |---|---|
 | **Copy** | Copies the capture again |
-| **Claude Code** / **Codex** | Opens your terminal and starts that agent in your project with the capture. Pilcrow uses Terminal, or iTerm2, Ghostty or Warp if that's what opens `.command` files on your Mac ([which terminal](agents.md#which-terminal)). The first time, Pilcrow asks which project folder. The chevron next to the button changes it. |
+| **Claude Code** / **Codex** | Opens your terminal and starts that agent in your project with the capture. Pilcrow uses Terminal, or iTerm2, Ghostty 1.3 or later, or Warp if that's what opens `.command` files on your Mac ([which terminal](agents.md#which-terminal)). The first time, Pilcrow asks which project folder. The chevron next to the button changes it. |
 | **Show in Finder** | Reveals the capture folder |
 | **Discard** | Deletes the capture. It also clears the clipboard, unless you have copied something else since. |
 
