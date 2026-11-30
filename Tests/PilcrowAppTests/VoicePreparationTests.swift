@@ -14,7 +14,9 @@ final class VoicePreparationTests: XCTestCase {
     func testLatePreparationIsCancelledAndReleased() async throws {
         var analyzer: FakeAnalyzer? = FakeAnalyzer(hangsOn: .prepare)
         weak var released = analyzer
+        // Once when the caller gives up, again when the preparation finishes anyway.
         let cancelled = expectation(description: "late preparation cancelled")
+        cancelled.expectedFulfillmentCount = 2
         analyzer?.cancelled = { cancelled.fulfill() }
         let failure = await failure(preparing: analyzer!, within: .milliseconds(50))
         XCTAssertEqual(failure as? VoiceFailure, .analyzer)
@@ -47,7 +49,7 @@ final class VoicePreparationTests: XCTestCase {
     private func assertWorkerHearsCancellation(hangingOn step: FakeAnalyzer.Step, within limit: Duration,
                                                cancelling: Bool) async throws {
         let analyzer = FakeAnalyzer(hangsOn: step)
-        let preparation = Task { _ = try? await VoiceNarration.prepare(analyzer, within: limit) }
+        let preparation = Task { _ = try? await VoiceNarration.prepare(analyzer, within: limit, abandoned: .init(limit: 2)) }
         var deadline = ContinuousClock.now + .seconds(2)
         while !analyzer.isHanging, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         XCTAssertTrue(analyzer.isHanging)
@@ -71,14 +73,16 @@ final class VoicePreparationTests: XCTestCase {
     func testLaterSegmentPreparesInTheSessionFormatWithTheSameLimit() async throws {
         let session = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
         let ready = FakeAnalyzer()
-        let format = try await VoiceNarration.prepare(ready, in: session, within: .milliseconds(50))
+        let format = try await VoiceNarration.prepare(ready, in: session, within: .milliseconds(50),
+                                                         abandoned: .init(limit: 2))
         XCTAssertIdentical(format, session)
         XCTAssertEqual(ready.formatsReturned, 0, "The session already has its format")
         XCTAssertEqual(ready.preparations, 1)
 
         let hung = FakeAnalyzer(hangsOn: .prepare)
         let preparation = Task { () -> Error? in
-            do { _ = try await VoiceNarration.prepare(hung, in: session, within: .milliseconds(50)); return nil }
+            do { _ = try await VoiceNarration.prepare(hung, in: session, within: .milliseconds(50),
+                                                abandoned: .init(limit: 2)); return nil }
             catch { return error }
         }
         let failure = await preparation.value
@@ -88,7 +92,7 @@ final class VoicePreparationTests: XCTestCase {
 
     func testPreparedAnalyzerKeepsItsFormat() async throws {
         let analyzer = FakeAnalyzer()
-        let format = try await VoiceNarration.prepare(analyzer, within: .milliseconds(50))
+        let format = try await VoiceNarration.prepare(analyzer, within: .milliseconds(50), abandoned: .init(limit: 2))
         XCTAssertIdentical(format, analyzer.format)
         try await Task.sleep(for: .milliseconds(150))
         XCTAssertEqual(analyzer.cancellations, 0)
@@ -115,16 +119,77 @@ final class VoicePreparationTests: XCTestCase {
         XCTAssertNil(released)
     }
 
+    /// Speech can ignore cancellation and never return from prepare. Giving up must still ask the
+    /// analyzer itself to shut down, without waiting for the suspended work.
+    func testGivingUpAsksAPermanentlyHungAnalyzerToShutDown() async throws {
+        for cancelling in [false, true] {
+            let analyzer = FakeAnalyzer(hangsOn: .prepare)
+            let failure = await failure(preparing: analyzer, within: cancelling ? .seconds(60) : .milliseconds(50),
+                                        cancelling: cancelling, waitForPrepare: true)
+            XCTAssertNotNil(failure)
+            let deadline = ContinuousClock.now + .seconds(2)
+            while analyzer.cancellations == 0, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(analyzer.cancellations, 1, cancelling ? "after a stop" : "after the timeout")
+            XCTAssertTrue(analyzer.isHanging, "The fake keeps ignoring both")
+        }
+    }
+
+    /// Session after session with a wedged Speech: only `limit` abandoned warm-ups stay suspended.
+    /// Later sessions fail as analyzer failures at once and never start more work.
+    func testRepeatedSessionsWithAPermanentlyHungAnalyzerAreBounded() async throws {
+        let abandoned = VoiceNarration.AbandonedPreparations(limit: 2)
+        var analyzers: [FakeAnalyzer] = []
+        for _ in 0..<4 {
+            let analyzer = FakeAnalyzer(hangsOn: .prepare)
+            analyzers.append(analyzer)
+            let failure = await failure(preparing: analyzer, within: .milliseconds(50), abandoned: abandoned)
+            XCTAssertEqual(failure as? VoiceFailure, .analyzer)
+        }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while analyzers.prefix(2).contains(where: { $0.cancellations == 0 }), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(analyzers.map(\.preparations), [1, 1, 0, 0])
+        XCTAssertEqual(analyzers.map(\.formatsReturned), [1, 1, 0, 0])
+        XCTAssertEqual(analyzers.map(\.cancellations), [1, 1, 0, 0])
+        XCTAssertEqual(abandoned.outstanding, 2)
+
+        weak var refused = analyzers[3]
+        analyzers.removeLast()
+        let releaseDeadline = ContinuousClock.now + .seconds(2)
+        while refused != nil, ContinuousClock.now < releaseDeadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(refused, "A refused session holds nothing")
+    }
+
+    /// When the analyzer does honour the shutdown, its slot is free for the next session.
+    func testHonouredShutdownFreesTheSlot() async throws {
+        let abandoned = VoiceNarration.AbandonedPreparations(limit: 1)
+        let first = FakeAnalyzer(hangsOn: .prepare, shutdownEndsHang: true)
+        _ = await failure(preparing: first, within: .milliseconds(50), abandoned: abandoned)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while abandoned.outstanding > 0, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(abandoned.outstanding, 0)
+
+        let second = FakeAnalyzer()
+        _ = try await VoiceNarration.prepare(second, within: .milliseconds(50), abandoned: abandoned)
+        XCTAssertEqual(second.preparations, 1)
+    }
+
     /// Returns how preparation ended, failing the test if it is still waiting after two seconds.
-    private func failure(preparing analyzer: FakeAnalyzer, within limit: Duration,
-                         cancelling: Bool = false) async -> Error? {
+    private func failure(preparing analyzer: FakeAnalyzer, within limit: Duration, cancelling: Bool = false,
+                         waitForPrepare: Bool = false,
+                         abandoned: VoiceNarration.AbandonedPreparations = .init(limit: 2)) async -> Error? {
         let preparation = Task { () -> Error? in
             do {
-                _ = try await VoiceNarration.prepare(analyzer, within: limit)
+                _ = try await VoiceNarration.prepare(analyzer, within: limit, abandoned: abandoned)
                 return nil
             } catch {
                 return error
             }
+        }
+        if waitForPrepare {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !analyzer.isHanging, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(5)) }
         }
         if cancelling { preparation.cancel() }
         let ended = expectation(description: "preparation ended")
@@ -153,9 +218,13 @@ private final class FakeAnalyzer: AnalyzerPreparation {
     private(set) var workerCancelled = false
     var isHanging: Bool { hung != nil }
     private let hangsOn: Step?
+    private let shutdownEndsHang: Bool
     private var hung: CheckedContinuation<Void, Never>?
 
-    init(hangsOn: Step? = nil) { self.hangsOn = hangsOn }
+    init(hangsOn: Step? = nil, shutdownEndsHang: Bool = false) {
+        self.hangsOn = hangsOn
+        self.shutdownEndsHang = shutdownEndsHang
+    }
 
     func preferredFormat() async -> AVAudioFormat? {
         if hangsOn == .format { await hang() }
@@ -171,6 +240,7 @@ private final class FakeAnalyzer: AnalyzerPreparation {
     func cancelAnalyzer() async {
         cancellations += 1
         cancelled()
+        if shutdownEndsHang { finishLate() }
     }
 
     func finishLate() {
