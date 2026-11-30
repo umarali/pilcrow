@@ -30,7 +30,7 @@ final class ExportCalibrationTests: XCTestCase {
             let data = try Data(contentsOf: folder.appendingPathComponent("strokes.json"))
             XCTAssertLessThan(data.count, Export.strokeDataLimit)
             let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-            XCTAssertEqual(object["version"] as? Int, 4)
+            XCTAssertEqual(object["version"] as? Int, 5)
             XCTAssertEqual(object["recognizerVersion"] as? String, ShapeRecognizer.version)
             let records = try XCTUnwrap(object["strokes"] as? [[String: Any]])
             XCTAssertEqual(records.count, 1)

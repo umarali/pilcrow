@@ -1,14 +1,14 @@
 import Foundation
 
 /// Local calibration evidence. Version 3 preserves frame points and records reversed shafts.
-/// Version 4 adds badge anchors.
+/// Version 4 adds badge anchors. Version 5 adds the shaft's rendered sample count.
 public struct StrokeRecording: Codable, Sendable {
     public let version: Int
     public let recognizerVersion: String
     public let strokes: [Record]
 
     public init(strokes: [Record]) {
-        version = 4
+        version = 5
         recognizerVersion = ShapeRecognizer.version
         self.strokes = strokes
     }
@@ -34,6 +34,9 @@ public struct StrokeRecording: Codable, Sendable {
         /// The rendered tip in frame points when it differs from the last recorded sample.
         public let shaftEnd: Point?
         public let shaftReversed: Bool?
+        /// How many recorded samples the shaft renders before a same-stroke head. Recordings
+        /// before schema 5 omit it, and the rebuilt shaft ends at the first sample equal to `shaftEnd`.
+        public let shaftPointCount: Int?
 
         public init(stroke: Stroke, frame: Frame) {
             id = stroke.id
@@ -45,13 +48,16 @@ public struct StrokeRecording: Codable, Sendable {
             decimated = originalPointCount > Self.pointLimit
             resampleMethod = decimated ? "uniform-index" : "none"
             let count = min(Self.pointLimit, originalPointCount)
-            points = (0..<count).map { index in
-                // Uniform index decimation preserves endpoints and original values.
-                let source = count <= 1 ? 0 : Int((Double(index) * Double(stroke.points.count - 1)
-                    / Double(count - 1)).rounded())
+            // Uniform index decimation preserves endpoints and original values.
+            let sources = (0..<count).map { index in
+                count <= 1 ? 0 : Int((Double(index) * Double(stroke.points.count - 1) / Double(count - 1)).rounded())
+            }
+            points = sources.map { source in
                 let point = stroke.points[source]
                 return Point(x: point.x * frame.boundsInPoints.width, y: point.y * frame.boundsInPoints.height)
             }
+            // Count the recorded samples taken from the rendered prefix.
+            shaftPointCount = stroke.shaftPointCount.map { rendered in sources.count { $0 < rendered } }
             badgeAnchor = Point(x: stroke.badgeAnchor.x * frame.boundsInPoints.width,
                                 y: stroke.badgeAnchor.y * frame.boundsInPoints.height)
             downTime = stroke.downTime
@@ -87,8 +93,10 @@ public struct StrokeRecording: Codable, Sendable {
                                 badgeAnchor: fraction(badgeAnchor ?? points.first ?? .zero), shape: shape)
             stroke.absorbedInto = absorbedInto
             stroke.shaftReversed = shaftReversed
-            // A same-stroke head starts after the sample at the rendered tip.
-            if shaftReversed != true, let shaftEnd, let tip = points.dropFirst().firstIndex(of: shaftEnd) {
+            // A same-stroke head starts after the rendered prefix. Older files record only the tip's position.
+            if let shaftPointCount {
+                stroke.shaftPointCount = min(max(shaftPointCount, 0), points.count)
+            } else if shaftReversed != true, let shaftEnd, let tip = points.dropFirst().firstIndex(of: shaftEnd) {
                 stroke.shaftPointCount = tip + 1
             }
             return stroke
@@ -112,6 +120,7 @@ public struct StrokeRecording: Codable, Sendable {
             try values.encodeIfPresent(absorbedInto, forKey: .absorbedInto)
             try values.encodeIfPresent(shaftEnd, forKey: .shaftEnd)
             try values.encodeIfPresent(shaftReversed, forKey: .shaftReversed)
+            try values.encodeIfPresent(shaftPointCount, forKey: .shaftPointCount)
         }
     }
 }
