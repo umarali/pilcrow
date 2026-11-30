@@ -34,6 +34,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          # Full history, so the next step can check that the tag is on main.
+          fetch-depth: 0
       - name: Check the tag matches the app version
         id: version
         run: |
@@ -43,6 +45,12 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Check the tagged commit is on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Tag $GITHUB_REF_NAME points at $GITHUB_SHA, which is not on main. Merge it to main, then tag the merged commit."
+            exit 1
+          fi
       - name: Show toolchain
         run: |
           xcodebuild -version
@@ -71,7 +79,7 @@ jobs:
           identities=$(security find-identity -v -p codesigning "$keychain" | awk -F '"' '$2 ~ /^Developer ID Application: / { split($1, field, " "); print field[2] }')
           count=$(printf '%s\n' "$identities" | awk 'NF { n++ } END { print n + 0 }')
           if [ "$count" -ne 1 ]; then
-            echo "::error::Expected one valid Developer ID Application identity in DEVELOPER_ID_P12, found $count. Export the certificate with its private key."
+            echo "::error::Expected one valid Developer ID Application identity in DEVELOPER_ID_P12, found $count. Export the certificate with its private key, and check that it hasn't expired or been revoked."
             exit 1
           fi
           echo "identity=$identities" >> "$GITHUB_OUTPUT"
@@ -80,6 +88,14 @@ jobs:
           PILCROW_SIGN_IDENTITY: ${{ steps.keychain.outputs.identity }}
         run: |
           ./tools/build-app.sh
+          # The download is for Apple silicon only; fail if the runner ever builds something else.
+          for binary in build/Pilcrow.app/Contents/MacOS/*; do
+            archs=$(lipo -archs "$binary")
+            if [ "$archs" != arm64 ]; then
+              echo "::error::$binary is built for '$archs', but the release is documented as Apple silicon (arm64) only."
+              exit 1
+            fi
+          done
           details=$(codesign -dvv build/Pilcrow.app 2>&1)
           if ! grep -q '^Authority=Developer ID Application: ' <<< "$details" || ! grep -q '^Timestamp=' <<< "$details"; then
             printf '%s\n' "$details"
@@ -144,12 +160,15 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           gh release create "$GITHUB_REF_NAME" "dist/Pilcrow-$VERSION.zip" "dist/Pilcrow-$VERSION.zip.sha256" \
-            --title "Pilcrow $VERSION" --generate-notes --draft
+            --title "Pilcrow $VERSION" --generate-notes --draft --verify-tag
       - name: Delete the temporary keychain
         if: always()
         run: |
           keychain="$RUNNER_TEMP/pilcrow-release.keychain-db"
+          failed=0
+          # Remove the key files even if deleting the keychain fails, then report the failure.
           if [ -e "$keychain" ]; then
-            security delete-keychain "$keychain"
+            security delete-keychain "$keychain" || { echo "::error::Could not delete the temporary keychain."; failed=1; }
           fi
-          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/notary-key.p8"
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/notary-key.p8" || failed=1
+          exit "$failed"

@@ -101,7 +101,7 @@ Use a signed build from [Building Pilcrow](building.md). Prepare a disposable do
 ## Release
 
 - [ ] Add the five release secrets to a `release` environment limited to `v*` tags, as in [Building](building.md#release). Push a tag that matches `PilcrowCore.version`. Expect the Release run to pass and leave a draft release with `Pilcrow-X.Y.Z.zip` and `Pilcrow-X.Y.Z.zip.sha256`. Check the log: no secret value appears, the spctl output shows `source=Notarized Developer ID`, and the delete-keychain step ran.
-- [ ] Push a tag that does not match the version, or run before the secrets are added. Expect the run to stop at the tag check or the secrets check with a clear error and no release. Delete that tag afterwards.
+- [ ] Push a tag that does not match the version, tag a commit that isn't on `main`, or run before the secrets are added. Expect the run to stop at the tag, `main` or secrets check with a clear error and no release. Delete that tag afterwards.
 - [ ] On a Mac that has never built Pilcrow, download the zip from the draft in Safari. Run `shasum -a 256 -c` against the `.sha256`, unzip, move Pilcrow.app to /Applications and open it. Expect only the standard "downloaded from the internet" prompt naming the developer, with no unidentified-developer or malware warning. `spctl -a -vv` and `xcrun stapler validate` on /Applications/Pilcrow.app should both pass.
 - [ ] Using the downloaded build, grant Screen Recording, quit and reopen. Expect access to persist. Copy the Claude Code MCP setup command from Settings and check that it points at /Applications/Pilcrow.app, not an AppTranslocation path. Then publish the draft.
 

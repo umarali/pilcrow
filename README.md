@@ -40,7 +40,7 @@ The PNGs are on the clipboard as files too. Terminal agents read the paths, and 
 
 ## Install
 
-You need macOS 26 or later and Xcode 26 or later, selected with `xcode-select`. Pilcrow is tested on Apple silicon. Signed, notarized downloads will be on [Releases](https://github.com/umarali/pilcrow/releases) from the first tagged version ([#1](https://github.com/umarali/pilcrow/issues/1)).
+You need macOS 26 or later and Xcode 26 or later, selected with `xcode-select`. Pilcrow is tested on Apple silicon. Signed, notarized downloads will be on [Releases](https://github.com/umarali/pilcrow/releases) from the first tagged version ([#1](https://github.com/umarali/pilcrow/issues/1)). They are for Apple silicon only. Move `Pilcrow.app` to `/Applications` before you open it the first time, so the MCP setup command in Settings points at a path that lasts.
 
 ```bash
 git clone https://github.com/umarali/pilcrow.git

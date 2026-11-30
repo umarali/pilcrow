@@ -80,13 +80,19 @@ final class ReleaseWorkflowTests: XCTestCase {
         let cleanup = try XCTUnwrap(steps.last)
         XCTAssertTrue(cleanup.contains("if: always()"))
         XCTAssertTrue(cleanup.contains("security delete-keychain"))
+        let lines = cleanup.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        let delete = try XCTUnwrap(lines.firstIndex { $0.contains("security delete-keychain") })
+        XCTAssertTrue(lines[delete].contains("||"), "A failed delete must not stop the step before the files go")
+        let removeFiles = try XCTUnwrap(lines.firstIndex { $0.hasPrefix("rm -f") })
+        XCTAssertGreaterThan(removeFiles, delete)
         XCTAssertEqual(steps.filter { $0.contains("security create-keychain") }.count, 1)
     }
 
     func testPublishesOnlyAfterTestsNotarizationAndVerification() throws {
         let text = try workflow()
         let order = try [
-            "GITHUB_REF_NAME", "./tools/test.sh", "security import", "./tools/build-app.sh",
+            "GITHUB_REF_NAME", "git merge-base --is-ancestor", "./tools/test.sh", "security import", "./tools/build-app.sh",
+            "lipo -archs",
             "xcrun notarytool submit", "xcrun stapler staple", "spctl -a -vv",
             "codesign --verify --deep --strict", "shasum -a 256", "gh release create",
         ].map { try offset(of: $0, in: text) }
@@ -97,6 +103,13 @@ final class ReleaseWorkflowTests: XCTestCase {
         let create = try XCTUnwrap(try workflow().components(separatedBy: "\n      - ")
             .first { $0.contains("gh release create") })
         XCTAssertTrue(create.contains("--draft"), "The owner checks the download before publishing")
+        XCTAssertTrue(create.contains("--verify-tag"), "Never let gh recreate a deleted tag on another commit")
+    }
+
+    func testReleasesOnlyCommitsOnMain() throws {
+        let text = try workflow()
+        XCTAssertTrue(text.contains("fetch-depth: 0"), "The main check needs origin/main")
+        XCTAssertTrue(text.contains(#"git merge-base --is-ancestor "$GITHUB_SHA" origin/main"#))
     }
 
     func testActionsArePinnedLikeCI() throws {

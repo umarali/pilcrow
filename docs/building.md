@@ -56,8 +56,10 @@ and follow [Manual testing](manual-testing.md).
 
 Pushing a tag such as `v0.1.0` runs the
 [release workflow](../.github/workflows/release.yml) on GitHub. It checks the
-secrets and that the tag is `v` followed by `PilcrowCore.version`, then runs
-the tests and builds with `tools/build-app.sh` using the Developer ID identity.
+secrets, that the tag is `v` followed by `PilcrowCore.version` and that the
+tagged commit is on `main`, then runs the tests and builds with
+`tools/build-app.sh` using the Developer ID identity. The build is for Apple
+silicon (arm64) only, and the workflow fails if a binary is anything else.
 It notarizes and staples the app, checks the app unpacked from the final zip
 with `spctl` and `codesign`, and uploads `Pilcrow-0.1.0.zip` and its SHA-256
 to a draft GitHub Release with generated notes. Nothing is public until you
@@ -69,6 +71,9 @@ published release complete [#1](https://github.com/umarali/pilcrow/issues/1).
 In the repository's **Settings → Environments**, create an environment named
 `release`, limit it to tags matching `v*`, and add these secrets to it.
 Repository secrets also work, but then every workflow can read them.
+The `main` check runs from the workflow file in the tagged commit, so it stops
+a mistaken tag, not someone who can push an edited workflow. To limit who can
+create `v*` tags, add a tag ruleset under **Settings → Rules → Rulesets**.
 
 - `DEVELOPER_ID_P12`: your Developer ID Application certificate and its
   private key, exported from Keychain Access as a `.p12` and base64-encoded.
@@ -120,3 +125,8 @@ and `git tag -d v0.1.0`, then tag the fixed commit and push again.
 
 To check a download, put the zip and its `.sha256` file in one folder and run
 `shasum -a 256 -c Pilcrow-0.1.0.zip.sha256`.
+
+Move `Pilcrow.app` to `/Applications` before you open it the first time. macOS
+runs a quarantined app opened from Downloads from a temporary, randomized
+location (App Translocation), and the MCP setup command that Settings copies
+would then point at a path that disappears.
