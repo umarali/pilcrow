@@ -45,12 +45,18 @@ actor ExportStore {
 
     func holds(_ folder: URL) -> Bool { folders[folder] != nil }
 
-    /// Protect a copy before Review shows it, until `release`. False when it is already gone or,
-    /// for a first hold, past 24 hours; a hold taken earlier keeps it past that.
-    func hold(_ folder: URL, now: Date = Date()) -> Bool {
-        var info = stat()
-        guard folders[folder] != nil, staged[folder] == nil, lstat(folder.path, &info) == 0 else { return false }
-        if held[folder] == nil, isExpired(folder, now: now) { return false }
+    /// Protect a copy before Review shows it, until `release`. False when it is already gone or
+    /// replaced or, for a first hold, past 24 hours by the clock when the hold is granted; a hold
+    /// taken earlier keeps it past that.
+    func hold(_ folder: URL, now: @Sendable () -> Date = { Date() }) -> Bool {
+        var named = stat()
+        var locked = stat()
+        // This run's lock covers the folder it created. If that folder was moved away and
+        // another took its name, the lock protects nothing Review would show.
+        guard let descriptor = folders[folder], staged[folder] == nil, lstat(folder.path, &named) == 0,
+              fstat(descriptor, &locked) == 0, named.st_dev == locked.st_dev, named.st_ino == locked.st_ino
+        else { return false }
+        if held[folder] == nil, now().timeIntervalSince(FolderLock.created(locked)) > DeliveryText.retention { return false }
         held[folder, default: 0] += 1
         return true
     }

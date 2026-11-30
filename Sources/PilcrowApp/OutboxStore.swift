@@ -144,7 +144,8 @@ actor OutboxStore {
     /// copy while the outbox is missing or not a folder, is held too, and a send that publishes
     /// it later takes the new folder's lock. So is one whose unpublished outbox folder can't be
     /// opened: the recovery copy has the files, and only a send that publishes reports the outbox.
-    func hold(_ id: UUID, requireItem: Bool = true, now: Date = Date()) -> ReviewHold {
+    /// The age check reads the clock after locking, since the lock can wait past expiry.
+    func hold(_ id: UUID, requireItem: Bool = true, now: @Sendable () -> Date = { Date() }) -> ReviewHold {
         if let hold = held[id] {
             held[id] = (hold.count + 1, hold.descriptor)
             return .held
@@ -159,9 +160,14 @@ actor OutboxStore {
             }
             return [ENOENT, ENOTDIR].contains(error) ? .gone : .failed
         }
-        guard now.timeIntervalSince(FolderLock.created(info)) <= DeliveryText.retention else { return .gone }
         switch FolderLock.acquire(item, opened: holdOpened) {
         case .locked(let descriptor):
+            var locked = stat()
+            guard fstat(descriptor, &locked) == 0,
+                  now().timeIntervalSince(FolderLock.created(locked)) <= DeliveryText.retention else {
+                close(descriptor)
+                return .gone
+            }
             held[id] = (1, descriptor)
             return .held
         case .busy: return .busy

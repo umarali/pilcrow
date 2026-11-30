@@ -127,28 +127,45 @@ final class FinishedCapture {
     /// Protect this capture's files before Review shows it, against retention here and in any
     /// other running Pilcrow, until `release`. Gone once retention or Clear removed them, or when
     /// a first Review comes more than 24 hours after Finish; a Review already holding it keeps
-    /// it. A words-only capture that never had a folder is still available until then.
-    func hold(now: Date = Date()) async -> ReviewHold {
-        if holds == 0, now.timeIntervalSince(approval.finishedAt) > DeliveryText.retention { return .gone }
+    /// it. A words-only capture that never had a folder is still available until then. A first
+    /// hold reads `now` again once it has its locks, which can wait past expiry.
+    func hold(now: @escaping @Sendable () -> Date = { Date() }) async -> ReviewHold {
+        let first = holds == 0
+        if first, expired(at: now()) { return .gone }
         let result = await acquire(now: now)
-        if result == .held { holds += 1 }
+        guard result == .held else { return result }
+        if first, expired(at: now()) {
+            await releaseStores()
+            return .gone
+        }
+        holds += 1
         return result
     }
 
-    private func acquire(now: Date) async -> ReviewHold {
+    private func expired(at now: Date) -> Bool { now.timeIntervalSince(approval.finishedAt) > DeliveryText.retention }
+
+    private func acquire(now: @escaping @Sendable () -> Date) async -> ReviewHold {
         guard approval.folder != outbox.folder(for: approval.id) else {
             return await outbox.hold(approval.id, requireItem: published || !approval.attachments.isEmpty, now: now)
         }
-        guard await exports.hold(approval.folder, now: now) else { return .gone }
         // A send publishes this recovery copy to the outbox; hold that item as well. While the
         // outbox is unavailable there is no item yet, and the send that publishes it locks it.
+        // The recovery copy goes last, so its age check is the latest.
         let outboxHold = await outbox.hold(approval.id, requireItem: false, now: now)
-        if outboxHold != .held { await exports.release(approval.folder) }
-        return outboxHold
+        guard outboxHold == .held else { return outboxHold }
+        guard await exports.hold(approval.folder, now: now) else {
+            await outbox.release(approval.id)
+            return .gone
+        }
+        return .held
     }
 
     func release() async {
         holds = max(0, holds - 1)
+        await releaseStores()
+    }
+
+    private func releaseStores() async {
         if approval.folder != outbox.folder(for: approval.id) { await exports.release(approval.folder) }
         await outbox.release(approval.id)
     }

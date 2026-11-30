@@ -131,7 +131,7 @@ final class StorageTests: XCTestCase {
         _ = await other.pruneBeforeSend()
         XCTAssertTrue(exists(item), "Neither store removes a capture Review shows")
         // A second Review open and one close still leave it held, even past 24 hours.
-        held = await capture.hold(now: Date().addingTimeInterval(25 * 60 * 60))
+        held = await capture.hold(now: { Date().addingTimeInterval(25 * 60 * 60) })
         XCTAssertEqual(held, .held)
         await capture.release()
         _ = await other.pruneBeforeSend()
@@ -244,7 +244,7 @@ final class StorageTests: XCTestCase {
             spokenSummary: "", hudAnchor: .zero, finishStartedAt: 0, finishedAt: finishedAt)
         let capture = FinishedCapture(approval: late, outbox: store, exports: exports, shellPath: "/bin/zsh", published: false)
         // Review opened an hour after Finish and stayed open.
-        let held = await capture.hold(now: finishedAt.addingTimeInterval(60 * 60))
+        let held = await capture.hold(now: { finishedAt.addingTimeInterval(60 * 60) })
         XCTAssertEqual(held, .held, "Review is showing the recovery copy")
         let project = try folder("project")
         _ = try await store.create(late, imageData: late.imageData, destination: .clipboard, project: nil, shellPath: "/bin/zsh")

@@ -244,7 +244,7 @@ final class ReviewAndClearTests: XCTestCase {
         // Opened at 23 hours and still open at 25: a second hold keeps it.
         let early = FinishedCapture(approval: approval(UUID(), folder: copy, finishedAt: dayOld), outbox: store,
                                     exports: exports, shellPath: "/bin/zsh", published: false)
-        held = await early.hold(now: dayOld.addingTimeInterval(23 * 60 * 60))
+        held = await early.hold(now: { dayOld.addingTimeInterval(23 * 60 * 60) })
         XCTAssertEqual(held, .held)
         held = await early.hold()
         XCTAssertEqual(held, .held)
@@ -304,7 +304,7 @@ final class ReviewAndClearTests: XCTestCase {
         }
     }
 
-    // MARK: Recovery copies: Discard, unreadable items and a peer's Clear
+    // MARK: Recovery copies: Discard, unreadable items, a peer's Clear, replaced folders
 
     /// A recovery copy whose frame exists only in the recovery folder, not yet published.
     @MainActor
@@ -421,6 +421,54 @@ final class ReviewAndClearTests: XCTestCase {
         XCTAssertEqual(lockState(item), "busy", "Review's hold covers the republished folder")
         await capture.release()
         XCTAssertEqual(lockState(item), "free")
+    }
+
+    /// The recovery folder was moved away and an empty folder took its name. The lock still
+    /// covers the moved folder, so Review must not open on the empty one.
+    @MainActor
+    func testRecoveryHoldRejectsAReplacedFolder() async throws {
+        let store = OutboxStore(root: root)
+        let exports = ExportStore(temporary: scratch)
+        let capture = try await recoveryCopy(store: store, exports: exports)
+        let copy = capture.approval.folder
+        try FileManager.default.moveItem(at: copy, to: scratch.appendingPathComponent("moved", isDirectory: true))
+        try FileManager.default.createDirectory(at: copy, withIntermediateDirectories: false)
+        let held = await capture.hold()
+        XCTAssertEqual(held, .gone, "A replacement is not the copy Review shows")
+    }
+
+    // MARK: A first Review that crosses expiry while locking
+
+    /// Review is asked for just before expiry and waits between open and lock until after it.
+    /// It stays closed, by Finish time or by the folder's date, and leaves no lock behind.
+    @MainActor
+    func testAFirstReviewThatCrossesExpiryWhileLockingStaysClosed() async throws {
+        for basis in ["finish", "folder"] {
+            let gate = Gate()
+            let store = OutboxStore(root: root, holdOpened: { _ in gate.pause() })
+            let exports = ExportStore(temporary: scratch)
+            let id = UUID()
+            let item = try await store.prepare(id)
+            // Finish time is exact; a folder date may be stored to the second, so it gets more room.
+            let finishedAt = basis == "finish" ? Date().addingTimeInterval(0.5 - DeliveryText.retention) : Date()
+            let capture = approval(id, folder: item, finishedAt: finishedAt)
+            _ = try await store.create(capture, imageData: [], destination: .clipboard, project: nil, shellPath: "/bin/zsh")
+            if basis == "folder" {
+                try FileManager.default.setAttributes([.creationDate: Date().addingTimeInterval(1.5 - DeliveryText.retention)],
+                                                      ofItemAtPath: item.path)
+            }
+            let finished = FinishedCapture(approval: capture, outbox: store, exports: exports, shellPath: "/bin/zsh",
+                                           published: true)
+            gate.armed = true
+            let holding = Task { await finished.hold() }
+            let paused = await Task.detached { gate.waitUntilPaused() }.value
+            XCTAssertTrue(paused, basis)
+            try await Task.sleep(for: .milliseconds(basis == "finish" ? 700 : 1600))
+            gate.proceed.signal()
+            let held = await holding.value
+            XCTAssertEqual(held, .gone, "\(basis): the hold was granted after expiry")
+            XCTAssertEqual(lockState(item), "free", "\(basis): the provisional lock is released")
+        }
     }
 
     // MARK: Send hands off after an off-main lookup
