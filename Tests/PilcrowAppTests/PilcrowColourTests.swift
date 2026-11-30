@@ -67,6 +67,32 @@ final class PilcrowColourTests: XCTestCase {
         }
     }
 
+    /// A dismissed receipt, whether it faded, expired or was cleared, lets go of the capture's
+    /// PNG bytes, words and thumbnails, even while its owner still holds the receipt, and its
+    /// Review action does nothing. The panel is built but never shown.
+    @MainActor
+    func testDismissedReceiptLetsGoOfItsCapture() throws {
+        _ = NSApplication.shared
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("pilcrow-hud-" + UUID().uuidString)
+        let approval = ApprovalExport(id: UUID(), folder: folder, text: "Synthetic text", attachments: [],
+                                      imageData: [Data(repeating: 1, count: 1024)],
+                                      marks: [.init(number: 1, words: "Move this", thumbnail: nil)],
+                                      spokenSummary: "", hudAnchor: .zero, finishStartedAt: 0, finishedAt: Date())
+        var capture: FinishedCapture? = FinishedCapture(approval: approval, outbox: OutboxStore(root: folder),
+            exports: ExportStore(temporary: folder), shellPath: "/bin/zsh", published: false)
+        weak var released = capture
+        var reviews = 0
+        // The app's Review action captures the capture, as AppDelegate's does.
+        let hud = try FinishHUD(capture: XCTUnwrap(capture), copied: true, saveFailed: false, colour: .coral,
+                                review: { [capture] in _ = capture; reviews += 1 }, didDismiss: {})
+        capture = nil
+        XCTAssertNotNil(released, "A showing receipt keeps its capture")
+        hud.dismiss()
+        XCTAssertNil(released, "A dismissed receipt must not keep the capture alive")
+        hud.openReview()
+        XCTAssertEqual(reviews, 0, "A dismissed receipt can't reopen its capture")
+    }
+
     @MainActor
     func testSelectingSwatchesPersistsEachChoice() throws {
         let name = "PilcrowColourTests.\(UUID().uuidString)"

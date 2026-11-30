@@ -319,10 +319,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             stateLog.error("Outbox retention: failed on the hourly pass")
         }
         await exports.removeStale()
-        // Forget a last capture this pass removed, so Review never opens without its files.
-        guard let last, lastWasStored, !(await last.isStored()),
-              finishedCapture === last, preview?.capture !== last else { return }
-        finishedCapture = nil
+        // Forget a last capture this pass removed, or a words-only one past 24 hours, so
+        // neither the menu nor its receipt reopens it.
+        guard let last else { return }
+        let removed = lastWasStored ? !(await last.isStored()) : false
+        let expired = Date().timeIntervalSince(last.approval.finishedAt) > DeliveryText.retention
+        guard removed || expired, finishedCapture === last, preview?.capture !== last else { return }
+        forget(last)
+    }
+
+    /// Let go of the last capture and its receipt, including the receipt's Review action.
+    private func forget(_ capture: FinishedCapture) {
+        if finishedCapture === capture { finishedCapture = nil }
+        if let hud, hud.shows(capture) {
+            hud.dismiss()
+            self.hud = nil
+        }
     }
 
     private func showHUD(_ capture: FinishedCapture, colour: PilcrowColour, copied: Bool, saveFailed: Bool, successNotice: UUID?) {
@@ -331,6 +343,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             review: { [weak self] in self?.review(capture) },
             didDismiss: { [weak self] in
                 if let successNotice { self?.expireResult(successNotice) }
+                // A faded receipt is done; drop it so it holds nothing.
+                if self?.hud?.dismissed == true { self?.hud = nil }
             })
         self.hud = hud
         hud.show()
@@ -353,7 +367,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let held = await capture.hold()
             openingReview = false
             guard held else {
-                if finishedCapture === capture { finishedCapture = nil }
+                forget(capture)
                 showResult("Capture no longer available")
                 return
             }
@@ -453,6 +467,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         clearingSent = true
         settings?.refreshCaptures()
         hud?.dismiss()
+        hud = nil
         preview?.cancel()
         Task {
             defer { clearingSent = false; settings?.refreshCaptures() }
@@ -460,12 +475,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let recoveryCleared = await exports.removeStale(clearAll: true)
             let outboxCleared = (try? await outbox.prune(clearAll: true)) != nil
             if recoveryCleared && outboxCleared {
-                finishedCapture = nil
+                if let last = finishedCapture { forget(last) }
                 showResult("Cleared recent captures")
                 return
             }
             // Even a partial Clear may have removed the last capture's files.
-            if let last = finishedCapture, !(await last.isStored()), finishedCapture === last { finishedCapture = nil }
+            if let last = finishedCapture, !(await last.isStored()), finishedCapture === last { forget(last) }
             showResult("Couldn’t clear some recent captures")
         }
     }

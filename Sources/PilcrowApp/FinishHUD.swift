@@ -169,14 +169,15 @@ private final class FinishPanel: NSPanel {
 
 @MainActor
 final class FinishHUD: NSObject {
-    private let capture: FinishedCapture
-    private let review: () -> Void
+    /// Both let go on dismissal, so a faded, expired or cleared receipt keeps no capture alive.
+    private var capture: FinishedCapture?
+    private var review: (() -> Void)?
     private let didDismiss: @MainActor () -> Void
     private let panel = FinishPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                                    backing: .buffered, defer: false)
     private var timer: Timer?
     private var hideAt = ContinuousClock.now
-    private var dismissed = false
+    private(set) var dismissed = false
     private let text: ReceiptText
     private let colour: PilcrowColour
     /// The count on the thumbnail, nil for a words-only capture.
@@ -223,7 +224,7 @@ final class FinishHUD: NSObject {
         words.orientation = .vertical
         words.alignment = .leading
         words.spacing = 3
-        let stack = NSStackView(views: [thumbnail(), words])
+        let stack = NSStackView(views: [thumbnail(capture.approval), words])
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 10
@@ -237,14 +238,14 @@ final class FinishHUD: NSObject {
         panel.contentView = material
     }
 
-    private func thumbnail() -> NSView {
+    private func thumbnail(_ approval: ApprovalExport) -> NSView {
         let tile = NSView()
         tile.translatesAutoresizingMaskIntoConstraints = false
         tile.widthAnchor.constraint(equalToConstant: 40).isActive = true
         tile.heightAnchor.constraint(equalToConstant: 38).isActive = true
-        let count = capture.approval.marks.count
+        let count = approval.marks.count
         let image = NSImageView(frame: NSRect(x: 0, y: 3, width: 35, height: 30))
-        if let cgImage = capture.approval.marks.first?.thumbnail {
+        if let cgImage = approval.marks.first?.thumbnail {
             image.image = NSImage(cgImage: cgImage, size: .zero)
         } else {
             image.image = NSImage(systemSymbolName: count == 0 ? "text.quote" : "photo", accessibilityDescription: nil)
@@ -275,8 +276,10 @@ final class FinishHUD: NSObject {
         return badge
     }
 
+    func shows(_ capture: FinishedCapture) -> Bool { self.capture === capture }
+
     func show() {
-        let anchor = capture.approval.hudAnchor
+        guard let anchor = capture?.approval.hudAnchor else { return }
         let area = NSScreen.screens.first { $0.frame.intersects(anchor) }?.visibleFrame
             ?? NSScreen.main?.visibleFrame ?? anchor
         panel.setFrame(NSRect(x: max(area.minX + 12, min(anchor.maxX, area.maxX - 12) - 320),
@@ -308,6 +311,8 @@ final class FinishHUD: NSObject {
     func dismiss() {
         guard !dismissed else { return }
         dismissed = true
+        capture = nil
+        review = nil
         timer?.invalidate()
         timer = nil
         panel.ignoresMouseEvents = true
@@ -319,13 +324,14 @@ final class FinishHUD: NSObject {
         }, completionHandler: {
             Task { @MainActor in
                 panel.orderOut(nil)
+                panel.contentView = nil // The thumbnail too.
                 didDismiss()
             }
         })
     }
 
-    private func openReview() {
-        guard !dismissed, !capture.isDiscarded else { return }
+    func openReview() {
+        guard !dismissed, let capture, !capture.isDiscarded, let review else { return }
         dismiss()
         review()
     }
