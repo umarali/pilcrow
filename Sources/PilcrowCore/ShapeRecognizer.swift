@@ -2,7 +2,7 @@ import Foundation
 
 /// Classifies completed ink without changing its recorded points.
 public enum ShapeRecognizer {
-    public static let version = "d28-forgiving-v11"
+    public static let version = "d28-forgiving-v12"
     private static let arrowMargin = 20.0
     private static let straightnessLimit = 1.2
     private static let minimumShaftLength = 30.0
@@ -317,8 +317,26 @@ public enum ShapeRecognizer {
     private static func closesSecondLoop(_ ink: [Point], offsets: [Double], maximumTravel: Double) -> Bool {
         // A circle encloses the most area for its travel.
         guard let length = offsets.last, length >= 12 * .pi, maximumTravel >= 12 * .pi else { return false }
-        // About 1 pt apart, and at most 512 samples however long or dense the ink.
-        let count = Int(min(512, ceil(length)))
+        // About 1 pt apart however long the ink, so a small loop beside a long outline is judged
+        // as it is on its own. Up to 512 samples this is the whole check.
+        let count = Int(min(65_536, ceil(length)))
+        guard count > 512 else {
+            return returnsAroundSecondLoop(ink, offsets: offsets, length: length, count: count,
+                                           maximumTravel: maximumTravel, budget: .max) ?? false
+        }
+        // Ordinary ink visits at most a few nearby edges per sample. Ink that keeps doubling back
+        // within a few points visits hundreds, so past the budget use 512 samples, as v11 did.
+        if let found = returnsAroundSecondLoop(ink, offsets: offsets, length: length, count: count,
+                                               maximumTravel: maximumTravel, budget: min(16 * count, 131_072)) {
+            return found
+        }
+        return returnsAroundSecondLoop(ink, offsets: offsets, length: length, count: 512,
+                                       maximumTravel: maximumTravel, budget: .max) ?? false
+    }
+
+    /// Checks `count` evenly spaced samples. Returns nil after visiting `budget` nearby edges.
+    private static func returnsAroundSecondLoop(_ ink: [Point], offsets: [Double], length: Double, count: Int,
+                                                maximumTravel: Double, budget: Int) -> Bool? {
         let step = length / Double(count)
         let origin = ink[0]
         let samples = resample(ink, offsets: offsets, length: length, count: count).map {
@@ -326,21 +344,33 @@ public enum ShapeRecognizer {
         }
         // Running shoelace sums give the area of any stretch closed by its chord.
         var sums = [0.0]
+        sums.reserveCapacity(samples.count)
         for (a, b) in zip(samples, samples.dropFirst()) {
             sums.append(sums[sums.count - 1] + a.x * b.y - b.x * a.y)
         }
-        // Bucket earlier samples so each sample meets only the edges that start near it.
+        // Bucket earlier samples so each sample meets only the edges that start near it. Every
+        // sample lies within `length` of the origin and a cell is wider than one step, so cell
+        // coordinates stay within ±`count` and pack into one key.
         let size = 4 + step
-        func cell(_ point: Point) -> SIMD2<Int> {
-            SIMD2(Int((point.x / size).rounded(.down)), Int((point.y / size).rounded(.down)))
+        func key(_ point: Point) -> Int {
+            CellLists.key(column: Int((point.x / size).rounded(.down)), row: Int((point.y / size).rounded(.down)))
         }
-        var buckets: [SIMD2<Int>: [Int]] = [:]
-        for end in samples.indices.dropFirst(2) {
-            buckets[cell(samples[end - 2]), default: []].append(end - 2)
-            let point = samples[end], home = cell(point)
-            for dx in -1...1 {
-                for dy in -1...1 {
-                    for start in buckets[home &+ SIMD2(dx, dy)] ?? [] {
+        // Travel past an edge is at most twice the samples' path distance from it, so an edge
+        // fewer than 6π / step samples back cannot close a 12π loop. Add each edge only after that.
+        let delay = max(1, Int(6 * .pi / step) - 1)
+        var buckets = CellLists(count: samples.count)
+        var visits = 0
+        for end in samples.indices.dropFirst(1 + delay) {
+            buckets.insert(end - 1 - delay, at: key(samples[end - 1 - delay]))
+            let point = samples[end]
+            let home = key(point)
+            for dy in -1...1 {
+                for dx in -1...1 {
+                    var start = buckets.first(at: home + CellLists.key(column: dx, row: dy))
+                    while start >= 0 {
+                        defer { start = buckets.next(after: start) }
+                        visits += 1
+                        if visits > budget { return nil }
                         let a = samples[start], b = samples[start + 1]
                         let travel = Double(end - start - 1) * step + distance(point, b)
                         guard travel >= 12 * .pi, travel <= maximumTravel,
@@ -353,6 +383,46 @@ public enum ShapeRecognizer {
             }
         }
         return false
+    }
+
+    /// Linked lists of sample indices keyed by grid cell, in an open-addressed table sized for
+    /// one cell per sample. Hashing a small integer key is much cheaper than a `Dictionary` lookup.
+    private struct CellLists {
+        private var keys: [Int]
+        private var heads: [Int]
+        private var links: [Int]
+        private let shift: Int
+        private let mask: Int
+
+        init(count: Int) {
+            var bits = 4
+            while 1 << bits < 2 * count { bits += 1 }
+            keys = Array(repeating: .min, count: 1 << bits)
+            heads = Array(repeating: -1, count: 1 << bits)
+            links = Array(repeating: -1, count: count)
+            shift = 64 - bits
+            mask = (1 << bits) - 1
+        }
+
+        /// Columns and rows within ±2^17 have distinct keys.
+        static func key(column: Int, row: Int) -> Int { row << 18 + column }
+
+        private func slot(_ key: Int) -> Int {
+            var slot = Int(truncatingIfNeeded: (UInt(bitPattern: key) &* 0x9E37_79B9_7F4A_7C15) >> UInt(shift))
+            while keys[slot] != key, keys[slot] != .min { slot = (slot + 1) & mask }
+            return slot
+        }
+
+        mutating func insert(_ item: Int, at key: Int) {
+            let slot = slot(key)
+            keys[slot] = key
+            links[item] = heads[slot]
+            heads[slot] = item
+        }
+
+        /// The most recent item in the cell, or -1.
+        func first(at key: Int) -> Int { heads[slot(key)] }
+        func next(after item: Int) -> Int { links[item] }
     }
 
     private static func isSimpleCircuit(_ ink: [Point]) -> Bool {

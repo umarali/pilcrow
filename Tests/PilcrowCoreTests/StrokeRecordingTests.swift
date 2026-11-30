@@ -102,7 +102,7 @@ final class StrokeRecordingTests: XCTestCase {
         let records = session.strokes.map { StrokeRecording.Record(stroke: $0, frame: frame) }
         let data = try JSONEncoder().encode(StrokeRecording(strokes: records))
         let decoded = try JSONDecoder().decode(StrokeRecording.self, from: data)
-        XCTAssertEqual(decoded.version, 4)
+        XCTAssertEqual(decoded.version, 5)
         for (index, record) in decoded.strokes.enumerated() {
             let live = session.strokes[index], rebuilt = record.stroke
             let label = "Mark \(live.id.rawValue)"
@@ -150,6 +150,53 @@ final class StrokeRecordingTests: XCTestCase {
                                                 existingMarks: [record.stroke]).shape, live)
     }
 
+    /// The rendered tip can repeat an earlier sample. The file records how many samples the
+    /// shaft renders, so the rebuilt shaft does not stop at the earlier copy.
+    func testShaftThatRevisitsItsTipRebuildsEveryRenderedSample() throws {
+        let size = Size(width: 800, height: 600)
+        let frame = Frame(id: Frame.ID(), displayID: 1, boundsInPoints: size)
+        func normalized(_ x: Double, _ y: Double) -> NormalizedPoint { NormalizedPoint(x: x / size.width, y: y / size.height) }
+        func framePoint(_ point: NormalizedPoint) -> Point { Point(x: point.x * size.width, y: point.y * size.height) }
+        let tip = normalized(300, 200)
+        var arrow = Stroke(id: 1, frameID: frame.id, downTime: 0, upTime: 1,
+                           points: [normalized(100, 200), tip, normalized(400, 200), tip, normalized(280, 190)],
+                           badgeAnchor: normalized(100, 200), shape: .arrow(from: nil, to: nil))
+        arrow.shaftPointCount = 4
+        XCTAssertEqual(arrow.renderedPoints.count, 4)
+        let data = try JSONEncoder().encode(StrokeRecording(strokes: [StrokeRecording.Record(stroke: arrow, frame: frame)]))
+        let decoded = try JSONDecoder().decode(StrokeRecording.self, from: data)
+        XCTAssertEqual(decoded.version, 5)
+        let record = try XCTUnwrap(decoded.strokes.first)
+        XCTAssertEqual(record.shaftPointCount, 4)
+        XCTAssertEqual(record.stroke.renderedPoints.map(framePoint), arrow.renderedPoints.map(framePoint))
+        XCTAssertEqual(record.stroke.shaftPointCount, 4)
+
+        // A schema 4 file has only the tip's coordinates and still stops at the first copy.
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        var strokes = try XCTUnwrap(legacy["strokes"] as? [[String: Any]])
+        strokes[0].removeValue(forKey: "shaftPointCount")
+        legacy["strokes"] = strokes
+        legacy["version"] = 4
+        let older = try JSONDecoder().decode(StrokeRecording.self, from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(older.strokes[0].shaftPointCount)
+        XCTAssertEqual(older.strokes[0].stroke.renderedPoints.count, 2)
+    }
+
+    func testDecimatedRecordMapsTheShaftCountToRecordedSamples() throws {
+        let size = Size(width: 800, height: 600)
+        let frame = Frame(id: Frame.ID(), displayID: 1, boundsInPoints: size)
+        let points = (0..<9_999).map { NormalizedPoint(x: Double($0) / 12_000, y: 0.5) }
+        var arrow = Stroke(id: 1, frameID: frame.id, downTime: 0, upTime: 1, points: points,
+                           badgeAnchor: points[0], shape: .arrow(from: nil, to: nil))
+        arrow.shaftPointCount = 6_001
+        let record = StrokeRecording.Record(stroke: arrow, frame: frame)
+        XCTAssertTrue(record.decimated)
+        // Recorded sample i is original sample 2i, so original samples 0...6,000 are recorded 0...3,000.
+        XCTAssertEqual(record.shaftPointCount, 3_001)
+        XCTAssertEqual(record.stroke.renderedPoints.last.map { $0.x * size.width },
+                       arrow.renderedPoints.last.map { $0.x * size.width })
+    }
+
     func testOlderRecordingsAnchorEachBadgeAtTheFirstSample() throws {
         for name in ["capture-a", "capture-b", "capture-1126", "open-loop"] {
             let capture = try StrokeRecording.fixture(named: name)
@@ -159,6 +206,7 @@ final class StrokeRecordingTests: XCTestCase {
                 let label = "\(name) mark \(record.id.rawValue)"
                 func framePoint(_ point: NormalizedPoint) -> Point { Point(x: point.x * size.width, y: point.y * size.height) }
                 XCTAssertNil(record.badgeAnchor, label)
+                XCTAssertNil(record.shaftPointCount, label)
                 XCTAssertEqual(stroke.points.map(framePoint), record.points, label)
                 XCTAssertEqual(framePoint(stroke.badgeAnchor), record.points.first, label)
                 XCTAssertEqual(stroke.id, record.id, label)

@@ -21,6 +21,26 @@ final class VoiceTimingTests: XCTestCase {
         XCTAssertEqual(words.map(\.end), [0.4, 0.6, 1])
     }
 
+    /// Word splitting and fix-line cleanup read the same quotes: attached or spaced quotes
+    /// around a filler keep it, and an unpaired elision still opens no quote.
+    func testQuotedWordsSurviveFromSplittingThroughCleanup() throws {
+        let frame = Frame(id: Frame.ID(), capturedAt: 0, displayID: 1, boundsInPoints: Size(width: 100, height: 100),
+                          pixelSize: Size(width: 100, height: 100))
+        let mark = Stroke(id: 1, frameID: frame.id, downTime: 0.2, upTime: 0.3,
+                          points: [NormalizedPoint(x: 0.5, y: 0.5)], badgeAnchor: NormalizedPoint(x: 0.5, y: 0.5))
+        for (text, words, cleaned) in [
+            ("type 'um' here", ["type", "'um'", "here"], "type 'um' here"),
+            ("type ' um ' here uh now", ["type", "'um'", "here", "uh", "now"], "type 'um' here now"),
+            ("type 'um wait' then uh go", ["type", "'um", "wait'", "then", "uh", "go"], "type 'um wait' then go"),
+            ("'tis the ' um ' time uh", ["'tis", "the", "'um'", "time", "uh"], "'tis the 'um' time"),
+        ] {
+            let split = timing.words(in: [.init(text: text, range: 0...1)], resultRange: 0...1, isFinal: true)
+            XCTAssertEqual(split.map(\.text), words, text)
+            let session = try Session(strokes: [mark], frames: [frame], words: split, transcriptLanguageCode: "en")
+            XCTAssertEqual(FixList.build(session: session).items.first?.words, cleaned, text)
+        }
+    }
+
     func testDashesAndAmpersandStandBetweenWords() {
         XCTAssertEqual(texts([.init(text: "rock & roll - wait — ( maybe ) – no .", range: nil)]),
                        ["rock", "&", "roll", "-", "wait", "—", "(maybe)", "–", "no."])
