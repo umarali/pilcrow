@@ -157,6 +157,8 @@ final class FinishHUD: NSObject {
     private var dismissed = false
     private let text: ReceiptText
     private let colour: PilcrowColour
+    /// The count on the thumbnail, nil for a words-only capture.
+    private(set) var receiptBadge: NSTextField?
 
     init(capture: FinishedCapture, copied: Bool, saveFailed: Bool, colour: PilcrowColour,
          review: @escaping () -> Void, didDismiss: @escaping @MainActor () -> Void) {
@@ -230,7 +232,8 @@ final class FinishHUD: NSObject {
         image.layer?.cornerRadius = 4
         image.layer?.masksToBounds = true
         tile.addSubview(image)
-        if let badge = Self.countBadge(count, colour: colour) { tile.addSubview(badge) }
+        receiptBadge = Self.countBadge(count, colour: colour)
+        if let receiptBadge { tile.addSubview(receiptBadge) }
         return tile
     }
 

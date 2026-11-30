@@ -248,7 +248,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings?.close()
         hud?.dismiss()
         hud = nil
-        let current = AnnotationSession(exports: exports, outbox: outbox, hotKeys: hotKeys, colour: colour, closing: { [weak self] in
+        // The receipt uses the colour this session draws with, even if Settings changes it later.
+        let sessionColour = colour
+        let current = AnnotationSession(exports: exports, outbox: outbox, hotKeys: hotKeys, colour: sessionColour, closing: { [weak self] in
             self?.finishing = true
             self?.updateStatusIcon()
             self?.start.isEnabled = false
@@ -286,7 +288,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 do { try capture.copy(); copied = true }
                 catch { copied = false }
                 let notice = self.showResult(saveFailed ? "Couldn’t save capture" : (copied ? "Copied · ⌘V" : "Couldn’t copy capture"))
-                self.showHUD(capture, copied: copied, saveFailed: saveFailed, successNotice: copied && !saveFailed ? notice : nil)
+                self.showHUD(capture, colour: sessionColour, copied: copied, saveFailed: saveFailed,
+                             successNotice: copied && !saveFailed ? notice : nil)
                 let milliseconds = (ProcessInfo.processInfo.systemUptime - approval.finishStartedAt) * 1000
                 stateLog.notice("Finish-to-HUD: \(milliseconds, privacy: .public) ms, including voice drain")
                 self.finishing = false
@@ -322,7 +325,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         finishedCapture = nil
     }
 
-    private func showHUD(_ capture: FinishedCapture, copied: Bool, saveFailed: Bool, successNotice: UUID?) {
+    private func showHUD(_ capture: FinishedCapture, colour: PilcrowColour, copied: Bool, saveFailed: Bool, successNotice: UUID?) {
         hud?.dismiss()
         let hud = FinishHUD(capture: capture, copied: copied, saveFailed: saveFailed, colour: colour,
             review: { [weak self] in self?.review(capture) },

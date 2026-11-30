@@ -118,6 +118,27 @@ final class MarkRendererTests: XCTestCase {
                                            width: core.size.width, height: core.size.height))
     }
 
+    /// Near the right edge the pin's badge flips left of the dot; the renderer and Core must still agree.
+    func testPinBadgeFlippedLeftAtTheRightEdgeStaysWhereCoreHitTestsIt() throws {
+        let size = Size(width: 400, height: 300)
+        let frame = Frame(id: Frame.ID(), displayID: 1, boundsInPoints: size)
+        var session = Session()
+        try session.addFrame(frame)
+        let pin = try session.beginStroke(at: 0, frame: frame.id, firstPoint: NormalizedPoint(x: 392.0 / 400, y: 0.5))
+        session.endStroke(id: pin, at: 0.5)
+        let core = MarkBadgeGeometry.pinBadge(at: Point(x: 392, y: 150), in: size, id: pin)
+        XCTAssertLessThan(core.origin.x + core.size.width, 392, "The badge sits left of the dot")
+        let tip = (core.origin.x + core.size.width / 2, core.origin.y + core.size.height / 2)
+        let samples = [(240.0, 260.0), tip].map { NormalizedPoint(x: $0.0 / 400, y: $0.1 / 300) }
+        let arrow = try session.beginStroke(at: 1, frame: frame.id, firstPoint: samples[0])
+        session.append(point: samples[1], to: arrow)
+        session.endStroke(id: arrow, at: 2)
+        XCTAssertEqual(session.liveMarks.last?.shape, .arrow(from: nil, to: pin))
+        let badges = placeBadges(session.liveMarks, canvas: CGSize(width: 400, height: 300))
+        XCTAssertEqual(badges[pin], CGRect(x: core.origin.x, y: 300 - core.origin.y - core.size.height,
+                                           width: core.size.width, height: core.size.height))
+    }
+
     func testTargetedArrowDrawsItsHeadAtTheTrimmedTipAndBadgeAtTheTail() throws {
         let canvas = CGSize(width: 400, height: 300)
         // End the shaft near a pin and finish with a reverse hook pointing upwards.

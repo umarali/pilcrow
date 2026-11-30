@@ -40,6 +40,33 @@ final class PilcrowColourTests: XCTestCase {
         }
     }
 
+    private func sRGB(_ colour: NSColor?) throws -> [Int] {
+        let converted = try XCTUnwrap(colour?.usingColorSpace(.sRGB))
+        return [converted.redComponent, converted.greenComponent, converted.blueComponent].map { Int(($0 * 255).rounded()) }
+    }
+
+    /// The receipt draws its count badge in the colour it was given, the one the session drew with.
+    /// The panel is built but never shown.
+    @MainActor
+    func testReceiptUsesTheSessionColourForItsCountBadge() throws {
+        _ = NSApplication.shared
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("pilcrow-hud-" + UUID().uuidString)
+        let approval = ApprovalExport(id: UUID(), folder: folder, text: "Synthetic text", attachments: [], imageData: [],
+                                      marks: [.init(number: 1, words: "Move this", thumbnail: nil),
+                                              .init(number: 2, words: "And this", thumbnail: nil)],
+                                      spokenSummary: "", hudAnchor: .zero, finishStartedAt: 0)
+        let capture = FinishedCapture(approval: approval, outbox: OutboxStore(root: folder), exports: ExportStore(temporary: folder),
+                                      shellPath: "/bin/zsh", published: false)
+        for colour in PilcrowColour.allCases {
+            let hud = FinishHUD(capture: capture, copied: true, saveFailed: false, colour: colour,
+                                review: {}, didDismiss: {})
+            let badge = try XCTUnwrap(hud.receiptBadge)
+            XCTAssertEqual(badge.stringValue, "2")
+            XCTAssertEqual(try sRGB(badge.backgroundColor), try sRGB(NSColor(cgColor: colour.ink)), "\(colour) fill")
+            XCTAssertEqual(try sRGB(badge.textColor), try sRGB(NSColor(cgColor: colour.badgeText)), "\(colour) numeral")
+        }
+    }
+
     @MainActor
     func testSelectingSwatchesPersistsEachChoice() throws {
         let name = "PilcrowColourTests.\(UUID().uuidString)"
