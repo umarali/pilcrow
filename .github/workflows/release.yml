@@ -1,0 +1,155 @@
+name: Release
+
+# Runs only when a version tag is pushed. See docs/building.md#release for the secrets and steps.
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+jobs:
+  release:
+    runs-on: macos-26
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Check release secrets
+        env:
+          DEVELOPER_ID_P12: ${{ secrets.DEVELOPER_ID_P12 }}
+          DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          NOTARY_API_KEY: ${{ secrets.NOTARY_API_KEY }}
+          NOTARY_API_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
+          NOTARY_API_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
+        run: |
+          missing=()
+          for name in DEVELOPER_ID_P12 DEVELOPER_ID_P12_PASSWORD NOTARY_API_KEY NOTARY_API_KEY_ID NOTARY_API_ISSUER_ID; do
+            [ -n "${!name}" ] || missing+=("$name")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing release secrets: ${missing[*]}. See docs/building.md#release."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the tag matches the app version
+        id: version
+        run: |
+          version=$(sed -nE 's/^[[:space:]]*public static let version[[:space:]]*=[[:space:]]*"([^"]*)".*$/\1/p' Sources/PilcrowCore/PilcrowCore.swift)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match PilcrowCore.version ($version). Tag v$version, or change the version and tag again."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun swift --version
+      - name: Test (headless, no permissions requested)
+        run: ./tools/test.sh
+      - name: Import the Developer ID certificate into a temporary keychain
+        id: keychain
+        env:
+          DEVELOPER_ID_P12: ${{ secrets.DEVELOPER_ID_P12 }}
+          DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+        run: |
+          umask 077
+          keychain="$RUNNER_TEMP/pilcrow-release.keychain-db"
+          certificate="$RUNNER_TEMP/developer-id.p12"
+          trap 'rm -f "$certificate"' EXIT
+          keychain_password=$(openssl rand -hex 24)
+          echo "::add-mask::$keychain_password"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          printf '%s' "$DEVELOPER_ID_P12" | base64 --decode > "$certificate"
+          security import "$certificate" -k "$keychain" -f pkcs12 -P "$DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+          identities=$(security find-identity -v -p codesigning "$keychain" | awk -F '"' '$2 ~ /^Developer ID Application: / { split($1, field, " "); print field[2] }')
+          count=$(printf '%s\n' "$identities" | awk 'NF { n++ } END { print n + 0 }')
+          if [ "$count" -ne 1 ]; then
+            echo "::error::Expected one valid Developer ID Application identity in DEVELOPER_ID_P12, found $count. Export the certificate with its private key."
+            exit 1
+          fi
+          echo "identity=$identities" >> "$GITHUB_OUTPUT"
+      - name: Build and sign
+        env:
+          PILCROW_SIGN_IDENTITY: ${{ steps.keychain.outputs.identity }}
+        run: |
+          ./tools/build-app.sh
+          details=$(codesign -dvv build/Pilcrow.app 2>&1)
+          if ! grep -q '^Authority=Developer ID Application: ' <<< "$details" || ! grep -q '^Timestamp=' <<< "$details"; then
+            printf '%s\n' "$details"
+            echo "::error::The bundle needs a Developer ID signature with a secure timestamp before notarization."
+            exit 1
+          fi
+      - name: Notarize and staple
+        env:
+          NOTARY_API_KEY: ${{ secrets.NOTARY_API_KEY }}
+          NOTARY_API_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
+          NOTARY_API_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
+        run: |
+          umask 077
+          key="$RUNNER_TEMP/notary-key.p8"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$NOTARY_API_KEY" > "$key"
+          upload="$RUNNER_TEMP/Pilcrow-notarize.zip"
+          result="$RUNNER_TEMP/notary.json"
+          ditto -c -k --keepParent build/Pilcrow.app "$upload"
+          submit_exit=0
+          xcrun notarytool submit "$upload" --key "$key" --key-id "$NOTARY_API_KEY_ID" --issuer "$NOTARY_API_ISSUER_ID" \
+            --wait --timeout 30m --output-format json > "$result" || submit_exit=$?
+          id=$(plutil -extract id raw -o - "$result" 2> /dev/null || true)
+          status=$(plutil -extract status raw -o - "$result" 2> /dev/null || true)
+          if [ "$status" != Accepted ]; then
+            cat "$result" || true
+            if [ -n "$id" ]; then
+              xcrun notarytool log "$id" --key "$key" --key-id "$NOTARY_API_KEY_ID" --issuer "$NOTARY_API_ISSUER_ID" || true
+            fi
+            echo "::error::Notarization was not accepted (status ${status:-unknown}, notarytool exit $submit_exit)."
+            exit 1
+          fi
+          echo "Notarization $id accepted."
+          xcrun stapler staple build/Pilcrow.app
+          xcrun stapler validate build/Pilcrow.app
+      - name: Zip, verify and checksum
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          zip="Pilcrow-$VERSION.zip"
+          mkdir -p dist
+          ditto -c -k --keepParent build/Pilcrow.app "dist/$zip"
+          # Check the app as a downloader gets it: unpacked from the final zip.
+          unpacked="$RUNNER_TEMP/verify"
+          rm -rf "$unpacked"
+          ditto -x -k "dist/$zip" "$unpacked"
+          app="$unpacked/Pilcrow.app"
+          assessment=$(spctl -a -vv "$app" 2>&1) || { printf '%s\n' "$assessment"; echo "::error::Gatekeeper rejected the app."; exit 1; }
+          printf '%s\n' "$assessment"
+          if ! grep -q 'source=Notarized Developer ID' <<< "$assessment"; then
+            echo "::error::Gatekeeper did not report a notarized Developer ID app."
+            exit 1
+          fi
+          codesign --verify --deep --strict --verbose=2 "$app"
+          xcrun stapler validate "$app"
+          (cd dist && shasum -a 256 "$zip" > "$zip.sha256")
+          cat "dist/$zip.sha256"
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "dist/Pilcrow-$VERSION.zip" "dist/Pilcrow-$VERSION.zip.sha256" \
+            --title "Pilcrow $VERSION" --generate-notes
+      - name: Delete the temporary keychain
+        if: always()
+        run: |
+          keychain="$RUNNER_TEMP/pilcrow-release.keychain-db"
+          if [ -e "$keychain" ]; then
+            security delete-keychain "$keychain"
+          fi
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/notary-key.p8"

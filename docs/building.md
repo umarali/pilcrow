@@ -54,5 +54,64 @@ and follow [Manual testing](manual-testing.md).
 
 ## Release
 
-There is no release build yet. Developer ID signing, notarization and stapling
-are tracked in [#1](https://github.com/umarali/pilcrow/issues/1).
+Pushing a tag such as `v0.1.0` runs the
+[release workflow](../.github/workflows/release.yml) on GitHub. It checks the
+secrets and that the tag is `v` followed by `PilcrowCore.version`, then runs
+the tests and builds with `tools/build-app.sh` using the Developer ID identity.
+It notarizes and staples the app, checks the app unpacked from the final zip
+with `spctl` and `codesign`, and publishes `Pilcrow-0.1.0.zip` and its SHA-256
+as a GitHub Release with generated notes. The workflow has not run yet. Its
+first successful run completes [#1](https://github.com/umarali/pilcrow/issues/1).
+
+### Secrets
+
+In the repository's **Settings → Environments**, create an environment named
+`release`, limit it to tags matching `v*`, and add these secrets to it.
+Repository secrets also work, but then every workflow can read them.
+
+- `DEVELOPER_ID_P12`: your Developer ID Application certificate and its
+  private key, exported from Keychain Access as a `.p12` and base64-encoded.
+- `DEVELOPER_ID_P12_PASSWORD`: the password you set when exporting the `.p12`.
+- `NOTARY_API_KEY`: the contents of the `AuthKey_….p8` file for an App Store
+  Connect team API key with the Developer role.
+- `NOTARY_API_KEY_ID`: that key's ID.
+- `NOTARY_API_ISSUER_ID`: the issuer ID shown above your team keys in App
+  Store Connect.
+
+With the GitHub CLI, run these from the folder that holds the two files. The
+commands without input prompt for the value, which keeps it out of your shell
+history.
+
+```sh
+base64 -i DeveloperID.p12 | gh secret set DEVELOPER_ID_P12 --env release
+gh secret set DEVELOPER_ID_P12_PASSWORD --env release
+gh secret set NOTARY_API_KEY --env release < AuthKey_KEYID.p8
+gh secret set NOTARY_API_KEY_ID --env release
+gh secret set NOTARY_API_ISSUER_ID --env release
+```
+
+The first step stops the run and names any missing secret. The certificate
+goes into a temporary keychain that the last step deletes whether the run
+passes or fails. The key file is deleted when notarization finishes. The
+workflow never prints secret values.
+
+### Cut a release
+
+1. Set `version` in `Sources/PilcrowCore/PilcrowCore.swift` and merge the
+   change to `main`.
+2. Tag that commit and push the tag.
+
+   ```sh
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```
+
+3. Follow the **Release** run in the Actions tab. When it passes, the release
+   is published. Edit its notes on GitHub if you want.
+
+If a run fails before publishing, fix the cause and re-run it from the Actions
+tab. If the code needs a fix, delete the tag with `git push origin :v0.1.0`
+and `git tag -d v0.1.0`, then tag the fixed commit and push again.
+
+To check a download, put the zip and its `.sha256` file in one folder and run
+`shasum -a 256 -c Pilcrow-0.1.0.zip.sha256`.
