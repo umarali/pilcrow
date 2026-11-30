@@ -51,4 +51,123 @@ final class StrokeRecordingTests: XCTestCase {
         XCTAssertEqual(record.originalPointCount, 5000)
         XCTAssertEqual(record.points, points.map { Point(x: $0.x * 800, y: $0.y * 500) })
     }
+
+    func testRecordedFileAloneReplaysArrowLinksToPinBadges() throws {
+        let size = Size(width: 997.3, height: 601.7)
+        let frame = Frame(id: Frame.ID(), displayID: 1, boundsInPoints: size)
+        func framePoint(_ point: NormalizedPoint) -> Point { Point(x: point.x * size.width, y: point.y * size.height) }
+        func line(_ x0: Double, _ y0: Double, _ x1: Double, _ y1: Double) -> [Point] {
+            (0...24).map { Point(x: x0 + (x1 - x0) * Double($0) / 24, y: y0 + (y1 - y0) * Double($0) / 24) }
+        }
+        let hookTip = Point(x: 318.5, y: 208.2)
+        let gestures: [(ink: [Point], down: Double, up: Double)] = [
+            ([Point(x: 300.37, y: 200.11)], 0, 0.2),
+            ([Point(x: 700.53, y: 420.29)], 10, 10.2),
+            // Starts on pin 1's badge, beyond the 20 pt reach of its dot.
+            (line(324.2, 205.3, 690.1, 416.7), 20, 21),
+            // A same-stroke head after a tip on pin 1's badge.
+            (line(150, 520, hookTip.x, hookTip.y) + [Point(x: 309.6, y: 212.7), Point(x: 300.6, y: 217.2)], 30, 31),
+            (line(80, 560, 400, 560), 40, 41),
+            ([Point(x: 380, y: 545), Point(x: 400, y: 560), Point(x: 380, y: 575)], 42, 42.5),
+            // Starts on pin 2's badge. Pin 7 later fills its free tip.
+            (line(722, 425, 900, 150), 50, 51),
+            ([Point(x: 902, y: 148)], 60, 60.2),
+            // A pause at pen-down repeats the first sample. Two barbs there reverse the shaft.
+            ([Point(x: 500, y: 60)] + line(500, 60, 700, 60), 70, 71),
+            ([Point(x: 500, y: 60), Point(x: 522, y: 48)], 73, 73.5),
+            ([Point(x: 522, y: 72), Point(x: 500, y: 60)], 75.5, 76)
+        ]
+        var session = Session()
+        try session.addFrame(frame)
+        var penUpShapes: [MarkShape?] = []
+        for gesture in gestures {
+            let points = gesture.ink.map { NormalizedPoint(x: $0.x / size.width, y: $0.y / size.height) }
+            let id = try session.beginStroke(at: gesture.down, frame: frame.id, firstPoint: points[0])
+            for point in points.dropFirst() { session.append(point: point, to: id) }
+            session.endStroke(id: id, at: gesture.up)
+            penUpShapes.append(session.strokes.last?.shape)
+        }
+        XCTAssertEqual(session.strokes.map(\.id), [1, 2, 3, 4, 5, -6, 6, 7, 8, -10, -11])
+        XCTAssertEqual(session.strokes[2].shape, .arrow(from: 1, to: 2))
+        XCTAssertEqual(session.strokes[3].shape, .arrow(from: nil, to: 1))
+        XCTAssertNotNil(session.strokes[3].shaftPointCount)
+        XCTAssertEqual(session.strokes[4].shape, .arrow(from: nil, to: nil))
+        XCTAssertEqual(session.strokes[5].absorbedInto, 5)
+        XCTAssertEqual(penUpShapes[6], .arrow(from: 2, to: nil))
+        XCTAssertEqual(session.strokes[6].shape, .arrow(from: 2, to: 7))
+        XCTAssertEqual(session.strokes[8].shaftReversed, true)
+        XCTAssertNil(session.strokes[8].shaftPointCount)
+        XCTAssertEqual(session.strokes.suffix(2).map(\.absorbedInto), [8, 8])
+
+        let records = session.strokes.map { StrokeRecording.Record(stroke: $0, frame: frame) }
+        let data = try JSONEncoder().encode(StrokeRecording(strokes: records))
+        let decoded = try JSONDecoder().decode(StrokeRecording.self, from: data)
+        XCTAssertEqual(decoded.version, 4)
+        for (index, record) in decoded.strokes.enumerated() {
+            let live = session.strokes[index], rebuilt = record.stroke
+            let label = "Mark \(live.id.rawValue)"
+            XCTAssertEqual(record.badgeAnchor, framePoint(live.badgeAnchor), label)
+            XCTAssertEqual(rebuilt.id, live.id, label)
+            XCTAssertEqual(rebuilt.frameID, live.frameID, label)
+            XCTAssertEqual(rebuilt.downTime, live.downTime, label)
+            XCTAssertEqual(rebuilt.upTime, live.upTime, label)
+            XCTAssertEqual(rebuilt.shape, live.shape, label)
+            XCTAssertEqual(rebuilt.absorbedInto, live.absorbedInto, label)
+            XCTAssertEqual(rebuilt.shaftReversed, live.shaftReversed, label)
+            XCTAssertFalse(rebuilt.isDeleted, label)
+            // The recognizer sees the same frame points it saw live.
+            XCTAssertEqual(rebuilt.points.map(framePoint), live.points.map(framePoint), label)
+            XCTAssertEqual(rebuilt.renderedPoints.map(framePoint), live.renderedPoints.map(framePoint), label)
+            XCTAssertEqual(framePoint(rebuilt.badgeAnchor), framePoint(live.badgeAnchor), label)
+            // One gesture against the earlier records gives its pen-up shape.
+            let earlier = decoded.strokes[..<index].map(\.stroke)
+            XCTAssertEqual(record.replay(existingMarks: earlier), penUpShapes[index], label)
+        }
+        // Drawing order rebuilds the absorbed head and the link pin 7 added later.
+        let replayed = try decoded.replaySession()
+        XCTAssertEqual(replayed.strokes.map(\.id), session.strokes.map(\.id))
+        XCTAssertEqual(replayed.strokes.map(\.shape), session.strokes.map(\.shape))
+        XCTAssertEqual(replayed.strokes.map(\.absorbedInto), session.strokes.map(\.absorbedInto))
+        XCTAssertEqual(replayed.strokes.map(\.shaftPointCount), session.strokes.map(\.shaftPointCount))
+    }
+
+    func testBadgeAnchorAwayFromTheFirstSampleSurvivesTheFile() throws {
+        let size = Size(width: 997.3, height: 601.7)
+        let frame = Frame(id: Frame.ID(), displayID: 1, boundsInPoints: size)
+        func normalized(_ x: Double, _ y: Double) -> NormalizedPoint { NormalizedPoint(x: x / size.width, y: y / size.height) }
+        func framePoint(_ point: NormalizedPoint) -> Point { Point(x: point.x * size.width, y: point.y * size.height) }
+        let pin = Stroke(id: 1, frameID: frame.id, downTime: 0, upTime: 0.2, points: [normalized(300, 200)],
+                         badgeAnchor: normalized(300, 260), shape: .pin)
+        let data = try JSONEncoder().encode(StrokeRecording(strokes: [StrokeRecording.Record(stroke: pin, frame: frame)]))
+        let record = try XCTUnwrap(JSONDecoder().decode(StrokeRecording.self, from: data).strokes.first)
+        XCTAssertEqual(record.badgeAnchor, framePoint(pin.badgeAnchor))
+        XCTAssertEqual(framePoint(record.stroke.badgeAnchor), framePoint(pin.badgeAnchor))
+        // This shaft starts on the badge beside the anchor, 65 pt from the pin's ink.
+        let arrow = (0...24).map { Point(x: 320 + Double($0) * 12, y: 262) }
+        let live = ShapeRecognizer.classify(framePoints: arrow, frameSize: size, existingMarks: [pin]).shape
+        XCTAssertEqual(live, .arrow(from: 1, to: nil))
+        XCTAssertEqual(ShapeRecognizer.classify(framePoints: arrow, frameSize: size,
+                                                existingMarks: [record.stroke]).shape, live)
+    }
+
+    func testOlderRecordingsAnchorEachBadgeAtTheFirstSample() throws {
+        for name in ["capture-a", "capture-b", "capture-1126", "open-loop"] {
+            let capture = try StrokeRecording.fixture(named: name)
+            XCTAssertLessThan(capture.version, 4, name)
+            for record in capture.strokes {
+                let size = record.frameSize, stroke = record.stroke
+                let label = "\(name) mark \(record.id.rawValue)"
+                func framePoint(_ point: NormalizedPoint) -> Point { Point(x: point.x * size.width, y: point.y * size.height) }
+                XCTAssertNil(record.badgeAnchor, label)
+                XCTAssertEqual(stroke.points.map(framePoint), record.points, label)
+                XCTAssertEqual(framePoint(stroke.badgeAnchor), record.points.first, label)
+                XCTAssertEqual(stroke.id, record.id, label)
+                XCTAssertEqual(stroke.frameID, record.frameID, label)
+                XCTAssertEqual(stroke.shape, record.shape, label)
+                XCTAssertEqual(stroke.downTime, record.downTime, label)
+                XCTAssertEqual(stroke.upTime, record.upTime, label)
+                XCTAssertEqual(stroke.absorbedInto, record.absorbedInto, label)
+            }
+        }
+    }
 }

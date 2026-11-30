@@ -36,6 +36,16 @@ final class Capture1126ReplayTests: XCTestCase {
         }
     }
 
+    func testArrowsBetweenPinsReplayFromTheFileAlone() throws {
+        let capture = try StrokeRecording.fixture(named: "capture-1126")
+        for (index, record) in capture.strokes.enumerated() where [12, 13].contains(record.id) {
+            guard case .arrow(_?, _?) = record.shape else { return XCTFail("Expected mark \(record.id.rawValue) to join two pins") }
+            // Without the pins the shaft is plain ink.
+            XCTAssertEqual(record.replay(), .mark)
+            XCTAssertEqual(record.replay(existingMarks: capture.strokes[..<index].map(\.stroke)), record.shape)
+        }
+    }
+
     func testMark7KeepsTheConcaveLoopAsInk() throws {
         let stroke = try record(7)
         XCTAssertEqual(stroke.replay(), .area(.freeform))

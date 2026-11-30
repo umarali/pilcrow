@@ -16,9 +16,7 @@ extension StrokeRecording {
                 let frame = Frame(id: record.frameID, displayID: 1, boundsInPoints: record.frameSize)
                 try session.addFrame(frame)
             }
-            let points = record.points.map {
-                NormalizedPoint(x: $0.x / record.frameSize.width, y: $0.y / record.frameSize.height)
-            }
+            let points = record.stroke.points
             let id = try session.beginStroke(at: record.downTime, frame: record.frameID,
                                              firstPoint: XCTUnwrap(points.first))
             for point in points.dropFirst() { session.append(point: point, to: id) }
