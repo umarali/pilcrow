@@ -235,8 +235,8 @@ final class VoiceNarration {
     }
 
     /// Speech can hang while choosing a format or preparing, and it ignores cancellation.
-    /// Gives up after `limit` or on cancellation. A preparation that finishes later is cancelled
-    /// and never reaches the session.
+    /// Gives up after `limit` or on cancellation. A format that arrives later is not prepared, and a
+    /// preparation that finishes later is cancelled; neither reaches the session.
     static func prepare(_ segment: some AnalyzerPreparation, within limit: Duration) async throws -> AVAudioFormat {
         let waiter = PreparationWaiter()
         return try await withTaskCancellationHandler {
@@ -244,13 +244,19 @@ final class VoiceNarration {
                 waiter.continuation = continuation
                 let deadline = Task { @MainActor in
                     try await Task.sleep(for: limit)
-                    voiceLog.notice("Speech analyzer preparation timed out")
-                    waiter.resume(with: .failure(VoiceFailure.analyzer))
+                    if waiter.resume(with: .failure(VoiceFailure.analyzer)) {
+                        voiceLog.notice("Speech analyzer preparation timed out")
+                    }
                 }
                 Task { @MainActor in
                     let result: Result<AVAudioFormat, Error>
                     do {
                         guard let format = await segment.preferredFormat() else { throw VoiceFailure.analyzer }
+                        // The caller has given up, so don't load the model for a session that has ended.
+                        guard waiter.continuation != nil else {
+                            deadline.cancel()
+                            return
+                        }
                         try await segment.prepare(in: format)
                         result = .success(format)
                     } catch {
