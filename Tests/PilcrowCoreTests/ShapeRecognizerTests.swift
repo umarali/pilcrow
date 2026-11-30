@@ -1010,6 +1010,55 @@ final class ShapeRecognizerTests: XCTestCase {
         }
     }
 
+    /// The second-loop rule is local, so a small loop keeps its ink however long the outline is.
+    func testASmallSecondLoopKeepsItsInkBesideALargeOutline() {
+        let size = Size(width: 3000, height: 3000)
+        func loops(radius: Double, outside: Bool, segments: Int) -> [XY] {
+            let big = (0...segments).map { step -> XY in
+                let angle = 2 * .pi * Double(step) / Double(segments)
+                return (1500 + radius * cos(angle), 1500 + radius * sin(angle))
+            }
+            // A 9 pt radius loop tangent to the circle at its right-hand seam, continuing its direction.
+            let center = 1500 + radius + (outside ? 9 : -9)
+            let small = (1...80).map { step -> XY in
+                let angle = 2 * .pi * Double(step) / 80
+                return outside ? (center - 9 * cos(angle), 1500 + 9 * sin(angle))
+                    : (center + 9 * cos(angle), 1500 - 9 * sin(angle))
+            }
+            return big + small
+        }
+        for (radius, segments) in [(350.0, 400), (700, 800), (1200, 1400)] {
+            for outside in [true, false] {
+                let ink = loops(radius: radius, outside: outside, segments: segments)
+                for (points, order) in [(ink, "drawn last"), (Array(ink.reversed()), "drawn first")] {
+                    let shape = ShapeRecognizer.recognize(
+                        points: points.map { NormalizedPoint(x: $0.x / size.width, y: $0.y / size.height) },
+                        frameSize: size, existingMarks: [])
+                    XCTAssertEqual(shape, .area(.freeform), "\(radius) pt circle, loop \(outside ? "outside" : "inside") \(order)")
+                }
+            }
+            // Without the small loop the circle still tidies.
+            let circle = Array(loops(radius: radius, outside: true, segments: segments).dropLast(80))
+            guard case .area(.ellipse) = ShapeRecognizer.recognize(
+                points: circle.map { NormalizedPoint(x: $0.x / size.width, y: $0.y / size.height) },
+                frameSize: size, existingMarks: []) else { return XCTFail("\(radius) pt circle alone") }
+        }
+    }
+
+    /// Ink that doubles back within a few points at every sample would make the 1 pt check visit
+    /// hundreds of edges per sample. It falls back to the 512 samples v11 used, with the same result.
+    func testInkThatKeepsDoublingBackUsesTheCoarseSecondLoopCheck() {
+        let size = Size(width: 3000, height: 3000)
+        let zigzag = (0..<10_000).map { index -> NormalizedPoint in
+            let angle = 2 * .pi * Double(index) / 9_999
+            let radius = 300.0 + (index.isMultiple(of: 2) ? 3 : -3)
+            return NormalizedPoint(x: (1500 + radius * cos(angle)) / size.width,
+                                   y: (1500 + radius * sin(angle)) / size.height)
+        }
+        guard case .area(.ellipse) = ShapeRecognizer.recognize(points: zigzag, frameSize: size, existingMarks: [])
+        else { return XCTFail("Expected the v11 oval") }
+    }
+
     /// A circle that runs on past its start. Over the overshoot its radius changes by `drift` times the radius.
     private func overshoot(radius: Double, degrees: Double, drift: Double) -> [XY] {
         let sweep = (360 + degrees) * .pi / 180
