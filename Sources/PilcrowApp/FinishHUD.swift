@@ -55,7 +55,7 @@ final class FinishedCapture {
         guard !isSending, !isDiscarded else { throw DeliveryFailure("Capture unavailable") }
         isSending = true
         defer { isSending = false }
-        let retentionFailed = !(await outbox.pruneBeforeSend())
+        let retentionFailed = !(await outbox.pruneBeforeSend(keeping: approval.id))
         do {
             if !published {
                 _ = try await outbox.create(approval, imageData: approval.imageData,
@@ -108,6 +108,11 @@ final class FinishedCapture {
         defer { isSending = false }
         if stagedOutbox { try await outbox.finishDiscard(approval.id); stagedOutbox = false }
         if stagedRecovery { await exports.discard(approval.folder); stagedRecovery = false }
+    }
+
+    /// False once retention or Clear removed this capture's folder.
+    func isStored() async -> Bool {
+        approval.folder == outbox.folder(for: approval.id) ? await outbox.holds(approval.id) : await exports.holds(approval.folder)
     }
 
     static func project(for destination: Destination) -> URL? {

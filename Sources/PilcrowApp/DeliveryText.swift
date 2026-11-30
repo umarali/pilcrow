@@ -81,10 +81,13 @@ enum DeliveryText {
         let createdAt: Date
     }
 
+    /// Outbox captures and recovery copies are kept this long.
+    static let retention: TimeInterval = 24 * 60 * 60
+
     static func shouldRemove(_ item: RetentionCandidate, now: Date, clearAll: Bool = false) -> Bool {
         guard UUID(uuidString: item.name) != nil, item.isDirectory,
               !item.isSymlink, item.isOwnedByUser else { return false }
-        return clearAll || now.timeIntervalSince(item.createdAt) > 24 * 60 * 60
+        return clearAll || now.timeIntervalSince(item.createdAt) > retention
     }
 }
 

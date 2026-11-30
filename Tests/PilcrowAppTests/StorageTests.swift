@@ -1,0 +1,252 @@
+import XCTest
+import Foundation
+import CoreGraphics
+import PilcrowCore
+@testable import PilcrowApp
+
+/// Disposable folders only: an injected outbox root and temporary directory, never the real ones.
+final class StorageTests: XCTestCase {
+    private var scratch: URL!
+
+    override func setUpWithError() throws {
+        scratch = FileManager.default.temporaryDirectory.appendingPathComponent("pilcrow-storage-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: scratch)
+    }
+
+    private func folder(_ name: String, in parent: URL? = nil) throws -> URL {
+        let url = (parent ?? scratch).appendingPathComponent(name, isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        return url
+    }
+
+    private func backdate(_ url: URL, hours: Double) throws {
+        try FileManager.default.setAttributes([.creationDate: Date().addingTimeInterval(-hours * 60 * 60)],
+                                              ofItemAtPath: url.path)
+    }
+
+    private func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+
+    private func approval(_ id: UUID, folder: URL) -> ApprovalExport {
+        ApprovalExport(id: id, folder: folder, text: "Synthetic text", attachments: [], imageData: [], marks: [],
+                       spokenSummary: "", hudAnchor: .zero, finishStartedAt: 0)
+    }
+
+    // MARK: #5 · retention while Pilcrow runs
+
+    @MainActor
+    func testRetentionRepeatsHourlyUntilCancelled() async throws {
+        XCTAssertEqual(Retention.interval, .seconds(60 * 60))
+        final class Ticks { var count = 0 }
+        let ticks = Ticks()
+        let waiting = Retention.repeating(every: .seconds(60)) { ticks.count += 1 }
+        try await Task.sleep(for: .milliseconds(50))
+        waiting.cancel()
+        XCTAssertEqual(ticks.count, 0, "Launch runs its own pass; the timer waits one interval first")
+        let timer = Retention.repeating(every: .milliseconds(10)) { ticks.count += 1 }
+        let deadline = Date().addingTimeInterval(5)
+        while ticks.count < 3, Date() < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertGreaterThanOrEqual(ticks.count, 3)
+        timer.cancel()
+        let stopped = ticks.count
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(ticks.count, stopped)
+    }
+
+    func testRetentionKeepsTheCaptureReviewHoldsOpen() async throws {
+        let store = OutboxStore(root: scratch.appendingPathComponent("Pilcrow/Outbox"))
+        let held = UUID(), other = UUID(), recent = UUID()
+        for id in [held, other, recent] {
+            let item = try await store.prepare(id)
+            await store.releaseExport(id)
+            if id != recent { try backdate(item, hours: 25) }
+        }
+        var pruned = await store.pruneBeforeSend(keeping: held)
+        XCTAssertTrue(pruned)
+        XCTAssertTrue(exists(store.folder(for: held)), "Review still shows this capture")
+        XCTAssertFalse(exists(store.folder(for: other)))
+        XCTAssertTrue(exists(store.folder(for: recent)))
+        // Once Review closes, the next pass removes it.
+        pruned = await store.pruneBeforeSend()
+        XCTAssertTrue(pruned)
+        XCTAssertFalse(exists(store.folder(for: held)))
+        XCTAssertTrue(exists(store.folder(for: recent)))
+    }
+
+    @MainActor
+    func testLastCaptureKnowsWhenItsFilesAreGone() async throws {
+        let store = OutboxStore(root: scratch.appendingPathComponent("Pilcrow/Outbox"))
+        let exports = ExportStore(temporary: scratch)
+        let id = UUID()
+        let item = try await store.prepare(id)
+        await store.releaseExport(id)
+        let published = FinishedCapture(approval: approval(id, folder: item), outbox: store, exports: exports,
+                                        shellPath: "/bin/zsh", published: true)
+        let copy = try await exports.prepare()
+        await exports.retain(copy)
+        let recovered = FinishedCapture(approval: approval(UUID(), folder: copy), outbox: store, exports: exports,
+                                        shellPath: "/bin/zsh", published: false)
+        var stored = await published.isStored()
+        XCTAssertTrue(stored)
+        stored = await recovered.isStored()
+        XCTAssertTrue(stored)
+        try backdate(item, hours: 25)
+        try backdate(copy, hours: 25)
+        _ = await store.pruneBeforeSend()
+        await exports.removeStale()
+        stored = await published.isStored()
+        XCTAssertFalse(stored)
+        stored = await recovered.isStored()
+        XCTAssertFalse(stored)
+        XCTAssertFalse(exists(copy))
+    }
+
+    // MARK: #8 · message.md
+
+    @MainActor
+    func testFailedImageWriteLeavesOnlyTheDeliveredText() async throws {
+        var session = Session()
+        let size = Size(width: 800, height: 500)
+        let frame = Frame(id: Frame.ID(), capturedAt: 0, displayID: 1, boundsInPoints: size, pixelSize: size)
+        try session.addFrame(frame)
+        let pin = try session.beginStroke(at: 0, frame: frame.id, firstPoint: NormalizedPoint(x: 0.2, y: 0.3))
+        session.endStroke(id: pin, at: 0.5)
+        let context = try XCTUnwrap(CGContext(data: nil, width: 800, height: 500, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 800, height: 500))
+        let image = try XCTUnwrap(context.makeImage())
+
+        let store = OutboxStore(root: scratch.appendingPathComponent("Pilcrow/Outbox"))
+        let id = UUID()
+        let item = try await store.prepare(id)
+        // A directory at the crop's path makes its atomic write fail.
+        _ = try folder("mark-1.png", in: item)
+        let message = MessageBuilder.build(session: session)
+        let result = Export.write(session: session, message: message, originals: [frame.id: image], to: item)
+        XCTAssertEqual(result.failedFiles, ["mark-1.png"])
+        XCTAssertEqual(result.attachments, ["frame-1.png"])
+        XCTAssertFalse(exists(item.appendingPathComponent("message.md")), "Nothing reads message.md")
+
+        // The same text Finish builds for the clipboard, HUD and Review.
+        let missing = message.attachments.filter { !result.attachments.contains($0) }
+        let approval = ApprovalExport(id: id, folder: item,
+            text: DeliveryText.approved(coreText: message.text, failedImages: missing),
+            attachments: Export.attachments(session: session, message: message, names: result.attachments, visibleText: [:]),
+            imageData: result.attachments.compactMap { result.imageData[$0] }, marks: [], spokenSummary: "",
+            hudAnchor: .zero, finishStartedAt: 0)
+        _ = try await store.create(approval, imageData: approval.imageData, destination: .clipboard, project: nil,
+                                   shellPath: "/bin/zsh")
+        let delivered = FinishedCapture(approval: approval, outbox: store, exports: ExportStore(temporary: scratch),
+                                        shellPath: "/bin/zsh", published: true).agentText
+        XCTAssertTrue(delivered.contains("These images could not be saved: mark-1.png"))
+        XCTAssertTrue(delivered.contains(item.appendingPathComponent("frame-1.png").path))
+        XCTAssertFalse(delivered.contains(item.appendingPathComponent("mark-1.png").path))
+
+        let texts = try FileManager.default.contentsOfDirectory(atPath: item.path).filter { $0.hasSuffix(".md") }
+        XCTAssertEqual(texts, ["message-for-agent.md"])
+        let saved = try String(contentsOf: item.appendingPathComponent("message-for-agent.md"), encoding: .utf8)
+        XCTAssertTrue(saved.hasPrefix(delivered), "The saved message starts with exactly what was copied")
+        let manifest = try OutboxManifest.decoder().decode(OutboxManifest.self,
+            from: Data(contentsOf: item.appendingPathComponent("manifest.json")))
+        XCTAssertEqual(manifest.text, approval.text)
+        XCTAssertEqual(manifest.attachments.map(\.name), ["frame-1.png"])
+    }
+
+    // MARK: #6 · recovery copies
+
+    func testLaunchRemovesRecoveryCopiesOlderThanADay() async throws {
+        let old = try folder("pilcrow-recovery-" + UUID().uuidString)
+        try Data("synthetic".utf8).write(to: old.appendingPathComponent("frame-1.png"))
+        try backdate(old, hours: 25)
+        let recent = try folder("pilcrow-recovery-" + UUID().uuidString)
+        try backdate(recent, hours: 23)
+        let interrupted = try folder(".discarded-pilcrow-recovery-" + UUID().uuidString)
+        let legacy = try folder("pilcrow-" + UUID().uuidString)
+        let unrelated = try folder("pilcrow-recovery-notes")
+        try backdate(unrelated, hours: 48)
+        let target = try folder("target")
+        try backdate(target, hours: 48)
+        let link = scratch.appendingPathComponent("pilcrow-recovery-" + UUID().uuidString)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+
+        await ExportStore(temporary: scratch).removeStale()
+
+        XCTAssertFalse(exists(old), "A recovery copy past 24 hours goes at launch")
+        XCTAssertTrue(exists(recent), "A recent copy may still be on the clipboard")
+        XCTAssertFalse(exists(interrupted), "An interrupted discard goes at once")
+        XCTAssertFalse(exists(legacy))
+        XCTAssertTrue(exists(unrelated))
+        XCTAssertTrue(exists(target))
+        XCTAssertNotNil(try? FileManager.default.destinationOfSymbolicLink(atPath: link.path))
+    }
+
+    func testRecoveryCopiesExpireUnlessReviewHoldsOneAndClearRemovesThemAll() async throws {
+        let exports = ExportStore(temporary: scratch)
+        let held = try await exports.prepare()
+        await exports.retain(held)
+        let earlier = try await exports.prepare()
+        await exports.retain(earlier)
+        let otherRun = try folder("pilcrow-recovery-" + UUID().uuidString)
+        try backdate(held, hours: 25)
+        try backdate(earlier, hours: 25)
+
+        var removed = await exports.removeStale(keeping: held)
+        XCTAssertTrue(removed)
+        XCTAssertTrue(exists(held), "Review still shows this copy")
+        XCTAssertFalse(exists(earlier), "Nothing points to an expired earlier copy")
+        XCTAssertTrue(exists(otherRun))
+
+        // Another running Pilcrow keeps its own copy locked.
+        let locked = try folder("pilcrow-recovery-" + UUID().uuidString)
+        let descriptor = open(locked.path, O_RDONLY | O_DIRECTORY)
+        XCTAssertGreaterThanOrEqual(descriptor, 0)
+        XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
+        defer { close(descriptor) }
+
+        removed = await exports.removeStale(clearAll: true)
+        XCTAssertTrue(removed)
+        XCTAssertFalse(exists(held))
+        XCTAssertFalse(exists(otherRun))
+        XCTAssertTrue(exists(locked))
+    }
+
+    /// A recovery copy exists because the outbox save failed, so Settings offers Clear
+    /// for recovery copies even when the outbox is empty or missing.
+    func testSettingsOffersClearForRecoveryCopies() async throws {
+        let exports = ExportStore(temporary: scratch)
+        var has = await exports.hasRecoveryCopies()
+        XCTAssertFalse(has)
+
+        _ = try folder("pilcrow-recovery-notes")
+        let target = try folder("target")
+        try FileManager.default.createSymbolicLink(at: scratch.appendingPathComponent("pilcrow-recovery-" + UUID().uuidString),
+                                                   withDestinationURL: target)
+        has = await exports.hasRecoveryCopies()
+        XCTAssertFalse(has, "Clear leaves other names and symlinks alone")
+
+        let own = try await exports.prepare()
+        await exports.retain(own)
+        has = await exports.hasRecoveryCopies()
+        XCTAssertTrue(has, "This run's copy")
+        await exports.removeStale(clearAll: true)
+        has = await exports.hasRecoveryCopies()
+        XCTAssertFalse(has)
+
+        let leftover = try folder("pilcrow-recovery-" + UUID().uuidString)
+        has = await exports.hasRecoveryCopies()
+        XCTAssertTrue(has, "A copy from an earlier run")
+
+        // Another running Pilcrow keeps its own copy locked, and Clear skips it.
+        let descriptor = open(leftover.path, O_RDONLY | O_DIRECTORY)
+        XCTAssertGreaterThanOrEqual(descriptor, 0)
+        XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
+        defer { close(descriptor) }
+        has = await exports.hasRecoveryCopies()
+        XCTAssertFalse(has)
+        XCTAssertTrue(exists(leftover), "Asking never removes anything")
+    }
+}

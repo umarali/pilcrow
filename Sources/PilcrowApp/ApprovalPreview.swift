@@ -20,7 +20,7 @@ private final class ReviewDocument: NSView {
 /// Read-only crops and spoken words; each toolbar action is a single explicit send.
 @MainActor
 final class ApprovalPreview: NSObject, NSWindowDelegate, NSToolbarDelegate {
-    private let capture: FinishedCapture
+    let capture: FinishedCapture
     private let statusChanged: (String) -> Void
     private let discarded: () -> Void
     private let finished: () -> Void

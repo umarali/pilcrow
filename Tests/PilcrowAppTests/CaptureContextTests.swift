@@ -310,7 +310,6 @@ final class CaptureContextTests: XCTestCase {
         let manifest = try OutboxManifest.decoder().decode(OutboxManifest.self, from: Data(contentsOf: folder.appendingPathComponent("manifest.json")))
         XCTAssertEqual(manifest.attachments.first?.context, session.frames[0].context)
         XCTAssertEqual(manifest.attachments.last?.visibleText, "Save changes")
-        XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("message.md"), encoding: .utf8), message.text)
         XCTAssertTrue(try String(contentsOf: folder.appendingPathComponent("message-for-agent.md"), encoding: .utf8).hasPrefix(message.text))
         _ = try await store.route(approval, destination: .clipboard, project: nil, shellPath: "/bin/zsh")
         let routed = try OutboxManifest.decoder().decode(OutboxManifest.self, from: Data(contentsOf: folder.appendingPathComponent("manifest.json")))

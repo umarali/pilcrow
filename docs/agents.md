@@ -99,11 +99,10 @@ Each capture is a folder in `~/Library/Application Support/Pilcrow/Outbox/<id>/`
 | File | Purpose |
 |---|---|
 | `message-for-agent.md` | The message with image paths, used for Terminal sends. It ends with a note that the images contain each mark's words. |
-| `message.md` | The message without image paths |
 | `frame-N.png`, `mark-N.png` | The images |
 | `manifest.json` | Message text, attachment list, frame context and on-screen text. Written last; a capture with a manifest is available over MCP. |
 | `strokes.json` | Raw stroke points for tuning shape recognition. Never sent. |
 | `debug/voice.json` | Recognized words and timings for tuning voice alignment. Never sent. |
 | `send.command` | The script a Review send ran, if any |
 
-Folders are private (mode 0700). Captures older than 24 hours are deleted when Pilcrow launches, after Finish and before a Review send. See [Privacy](privacy.md#where-its-stored).
+Folders are private (mode 0700). Captures older than 24 hours are deleted when Pilcrow launches, every hour while it runs, after Finish and before a Review send. A capture open in Review stays until you close it. See [Privacy](privacy.md#where-its-stored).

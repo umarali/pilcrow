@@ -23,9 +23,9 @@ Window titles and on-screen text can contain private information, such as docume
 
 ## Where it's stored
 
-Captures are saved in `~/Library/Application Support/Pilcrow/Outbox`, in folders only you can read. Pilcrow deletes captures older than 24 hours when it launches, when you finish a capture, and before a Review send. Nothing runs on a timer, so while Pilcrow is quit or idle, older captures stay on disk until the next cleanup. The MCP server never serves a capture older than 24 hours. **Settings → Clear** deletes all captures now, and **Discard** in Review deletes one.
+Captures are saved in `~/Library/Application Support/Pilcrow/Outbox`, in folders only you can read. Pilcrow deletes captures older than 24 hours when it launches, every hour while it runs, when you finish a capture, and before a Review send. A capture you have open in Review stays until you close it. While Pilcrow is quit, older captures stay on disk until it next launches. The MCP server never serves a capture older than 24 hours. **Settings → Clear** deletes all captures now, and **Discard** in Review deletes one.
 
-If saving to the outbox fails, Pilcrow keeps a recovery copy in a private temporary folder named `pilcrow-recovery-<id>`, so the capture isn't lost. Clear doesn't remove recovery copies, and after Pilcrow restarts nothing in the app points to them. macOS clears temporary folders eventually ([#6](https://github.com/umarali/pilcrow/issues/6)).
+If saving to the outbox fails, Pilcrow keeps a recovery copy in a private temporary folder named `pilcrow-recovery-<id>`, so the capture isn't lost. Pilcrow deletes recovery copies older than 24 hours at launch and every hour, keeping one you have open in Review. Clear deletes them all.
 
 Review also remembers the project folder you chose for each agent.
 

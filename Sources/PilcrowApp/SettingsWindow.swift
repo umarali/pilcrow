@@ -9,6 +9,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private let recorder: ShortcutRecorder
     private let permissions: Permissions
     private let outbox: OutboxStore
+    private let exports: ExportStore
     private let canClear: () -> Bool
     private let changed: () -> Void
     private let model = SettingsPresentation()
@@ -22,12 +23,13 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private var captureRefresh: Task<Void, Never>?
 
     init(hotKeys: HotKeys, recorder: ShortcutRecorder, permissions: Permissions, outbox: OutboxStore,
-         colour: PilcrowColour, canClear: @escaping () -> Bool, clear: @escaping () -> Void,
+         exports: ExportStore, colour: PilcrowColour, canClear: @escaping () -> Bool, clear: @escaping () -> Void,
          colourChanged: @escaping (PilcrowColour) -> Void, changed: @escaping () -> Void) {
         self.hotKeys = hotKeys
         self.recorder = recorder
         self.permissions = permissions
         self.outbox = outbox
+        self.exports = exports
         self.canClear = canClear
         self.changed = changed
         super.init()
@@ -173,9 +175,11 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         captureRefresh?.cancel()
         captureRefresh = Task { [weak self] in
             guard let self else { return }
+            // A recovery copy usually means the outbox is empty or unusable.
             let hasCaptures = await outbox.hasClearableCaptures()
+            let hasRecovery = await exports.hasRecoveryCopies()
             guard !Task.isCancelled else { return }
-            model.canClear = hasCaptures && canClear()
+            model.canClear = (hasCaptures || hasRecovery) && canClear()
         }
     }
 

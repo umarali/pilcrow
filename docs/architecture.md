@@ -59,7 +59,6 @@ Outbox/
 └── <capture UUID>/       private item directory (0700)
     ├── frame-N.png      annotated screenshot for a display and pass, if available
     ├── mark-N.png       crop for a live mark, if available
-    ├── message.md       exported transcript and fix list
     ├── strokes.json     optional local gesture data
     ├── debug/
     │   └── voice.json   optional local transcript and timing trace
@@ -68,9 +67,9 @@ Outbox/
     └── manifest.json    item ID, time, destination, text and saved attachments
 ```
 
-- **Clipboard and HUD.** On Finish the app copies text with absolute image paths and image file URLs. The HUD reports the copy result. If publication fails, the app keeps available files for Copy and Show in Finder from Review, using a temporary recovery folder when possible.
+- **Clipboard and HUD.** On Finish the app copies text with absolute image paths and image file URLs. The HUD reports the copy result. If publication fails, the app keeps available files for Copy and Show in Finder from Review, using a temporary recovery folder when possible. Recovery folders expire after 24 hours like outbox items, and Clear removes them.
 - **Review.** Open it from the HUD or ¶ menu. It shows the saved crops and words and offers Copy, Claude Code, Codex, Show in Finder and Discard. Terminal sends use the chosen project folder and reuse the capture. A successful handoff means Terminal accepted the command file.
-- **MCP.** A configured client can fetch any valid published capture from the last 24 hours, regardless of the manifest destination. The server reads safe image attachments and message text through `pilcrow_latest`, `pilcrow_list` and `pilcrow_get`. Diagnostic JSON stays out of the manifest and handoff. The app prunes expired items on launch, after Finish and around secondary sends.
+- **MCP.** A configured client can fetch any valid published capture from the last 24 hours, regardless of the manifest destination. The server reads safe image attachments and message text through `pilcrow_latest`, `pilcrow_list` and `pilcrow_get`. Diagnostic JSON stays out of the manifest and handoff. The app prunes expired items on launch, every hour while it runs, after Finish and around secondary sends. A capture Review has open stays until Review closes.
 
 ## Replay a recognizer miss
 

@@ -68,7 +68,6 @@ final class CaptionExportTests: XCTestCase {
 
     func testTwentySpokenMarksKeepTheAnnotatedFrameWhenCaptionsOverflow() throws {
         let (session, original) = try fixture(markCount: 20, spokenCount: 20)
-        let message = MessageBuilder.build(session: session)
         XCTAssertEqual(FixList.build(session: session).items.filter { !$0.words.isEmpty }.count, 20)
         try withExport(session, original, colour: .teal) { result, folder in
             XCTAssertTrue(result.attachments.contains("frame-1.png"))
@@ -78,13 +77,12 @@ final class CaptionExportTests: XCTestCase {
             XCTAssertEqual(frame.width, 1600)
             XCTAssertEqual(frame.height, 900)
             XCTAssertFalse(try tealBands(frame, xRange: 390..<570).isEmpty, "The fallback frame keeps the ink")
-            XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("message.md"), encoding: .utf8), message.text)
         }
     }
 
     func testLongCaptionTruncationIsVisibleInPNGAndPreview() throws {
         let (session, original) = try fixture(long: true)
-        try withExport(session, original) { result, folder in
+        try withExport(session, original) { result, _ in
             let png = try image(result, "mark-1.png")
             let sourceHeight = try XCTUnwrap(MessageBuilder.build(session: session).cropPlans.first).outputSize.height
             XCTAssertLessThanOrEqual(png.height - sourceHeight, 8 * 22 + 32)
@@ -103,8 +101,6 @@ final class CaptionExportTests: XCTestCase {
                     try XCTUnwrap(result.imageData[name]).write(to: preview.appendingPathComponent(name))
                 }
             }
-            XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("message.md"), encoding: .utf8),
-                           MessageBuilder.build(session: session).text)
         }
     }
 
