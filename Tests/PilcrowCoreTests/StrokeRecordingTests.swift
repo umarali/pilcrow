@@ -71,7 +71,11 @@ final class StrokeRecordingTests: XCTestCase {
             ([Point(x: 380, y: 545), Point(x: 400, y: 560), Point(x: 380, y: 575)], 42, 42.5),
             // Starts on pin 2's badge. Pin 7 later fills its free tip.
             (line(722, 425, 900, 150), 50, 51),
-            ([Point(x: 902, y: 148)], 60, 60.2)
+            ([Point(x: 902, y: 148)], 60, 60.2),
+            // A pause at pen-down repeats the first sample. Two barbs there reverse the shaft.
+            ([Point(x: 500, y: 60)] + line(500, 60, 700, 60), 70, 71),
+            ([Point(x: 500, y: 60), Point(x: 522, y: 48)], 73, 73.5),
+            ([Point(x: 522, y: 72), Point(x: 500, y: 60)], 75.5, 76)
         ]
         var session = Session()
         try session.addFrame(frame)
@@ -83,7 +87,7 @@ final class StrokeRecordingTests: XCTestCase {
             session.endStroke(id: id, at: gesture.up)
             penUpShapes.append(session.strokes.last?.shape)
         }
-        XCTAssertEqual(session.strokes.map(\.id), [1, 2, 3, 4, 5, -6, 6, 7])
+        XCTAssertEqual(session.strokes.map(\.id), [1, 2, 3, 4, 5, -6, 6, 7, 8, -10, -11])
         XCTAssertEqual(session.strokes[2].shape, .arrow(from: 1, to: 2))
         XCTAssertEqual(session.strokes[3].shape, .arrow(from: nil, to: 1))
         XCTAssertNotNil(session.strokes[3].shaftPointCount)
@@ -91,6 +95,9 @@ final class StrokeRecordingTests: XCTestCase {
         XCTAssertEqual(session.strokes[5].absorbedInto, 5)
         XCTAssertEqual(penUpShapes[6], .arrow(from: 2, to: nil))
         XCTAssertEqual(session.strokes[6].shape, .arrow(from: 2, to: 7))
+        XCTAssertEqual(session.strokes[8].shaftReversed, true)
+        XCTAssertNil(session.strokes[8].shaftPointCount)
+        XCTAssertEqual(session.strokes.suffix(2).map(\.absorbedInto), [8, 8])
 
         let records = session.strokes.map { StrokeRecording.Record(stroke: $0, frame: frame) }
         let data = try JSONEncoder().encode(StrokeRecording(strokes: records))
