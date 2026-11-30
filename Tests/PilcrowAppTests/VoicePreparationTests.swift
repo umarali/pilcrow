@@ -33,12 +33,57 @@ final class VoicePreparationTests: XCTestCase {
         XCTAssertTrue(failure is CancellationError)
     }
 
+    /// Speech may honour cancellation sometimes, so the worker hears that the caller gave up.
+    func testCancellationReachesTheWarmUpWork() async throws {
+        try await assertWorkerHearsCancellation(hangingOn: .format, within: .seconds(60), cancelling: true)
+        try await assertWorkerHearsCancellation(hangingOn: .prepare, within: .seconds(60), cancelling: true)
+    }
+
+    func testTimeoutCancelsTheWarmUpWork() async throws {
+        try await assertWorkerHearsCancellation(hangingOn: .format, within: .milliseconds(50), cancelling: false)
+        try await assertWorkerHearsCancellation(hangingOn: .prepare, within: .milliseconds(50), cancelling: false)
+    }
+
+    private func assertWorkerHearsCancellation(hangingOn step: FakeAnalyzer.Step, within limit: Duration,
+                                               cancelling: Bool) async throws {
+        let analyzer = FakeAnalyzer(hangsOn: step)
+        let preparation = Task { _ = try? await VoiceNarration.prepare(analyzer, within: limit) }
+        var deadline = ContinuousClock.now + .seconds(2)
+        while !analyzer.isHanging, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(analyzer.isHanging)
+        if cancelling { preparation.cancel() }
+        await preparation.value
+        deadline = ContinuousClock.now + .seconds(2)
+        while !analyzer.workerCancelled, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(analyzer.workerCancelled, "\(step) should hear the cancellation")
+        analyzer.finishLate()
+    }
+
     func testLateFormatAfterTheLimitIsNotPrepared() async throws {
         try await assertLateFormatIsNotPrepared(within: .milliseconds(50), cancelling: false)
     }
 
     func testLateFormatAfterCancellationIsNotPrepared() async throws {
         try await assertLateFormatIsNotPrepared(within: .seconds(60), cancelling: true)
+    }
+
+    /// A later segment prepares in the session's format, with the same limit as warm-up.
+    func testLaterSegmentPreparesInTheSessionFormatWithTheSameLimit() async throws {
+        let session = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+        let ready = FakeAnalyzer()
+        let format = try await VoiceNarration.prepare(ready, in: session, within: .milliseconds(50))
+        XCTAssertIdentical(format, session)
+        XCTAssertEqual(ready.formatsReturned, 0, "The session already has its format")
+        XCTAssertEqual(ready.preparations, 1)
+
+        let hung = FakeAnalyzer(hangsOn: .prepare)
+        let preparation = Task { () -> Error? in
+            do { _ = try await VoiceNarration.prepare(hung, in: session, within: .milliseconds(50)); return nil }
+            catch { return error }
+        }
+        let failure = await preparation.value
+        XCTAssertEqual(failure as? VoiceFailure, .analyzer)
+        hung.finishLate()
     }
 
     func testPreparedAnalyzerKeepsItsFormat() async throws {
@@ -105,6 +150,8 @@ private final class FakeAnalyzer: AnalyzerPreparation {
     private(set) var cancellations = 0
     private(set) var formatsReturned = 0
     private(set) var preparations = 0
+    private(set) var workerCancelled = false
+    var isHanging: Bool { hung != nil }
     private let hangsOn: Step?
     private var hung: CheckedContinuation<Void, Never>?
 
@@ -131,7 +178,12 @@ private final class FakeAnalyzer: AnalyzerPreparation {
         hung = nil
     }
 
+    /// Like Speech, keeps waiting after cancellation, but records that it was asked to stop.
     private func hang() async {
-        await withCheckedContinuation { hung = $0 }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { hung = $0 }
+        } onCancel: {
+            Task { @MainActor in self.workerCancelled = true }
+        }
     }
 }

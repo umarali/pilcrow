@@ -98,6 +98,10 @@ struct TranscriptCleanup {
             if (character == "'" || character == "’"), previous?.isLetter == true, next?.isLetter == true {
                 continue // Apostrophe within a word.
             }
+            if character == "'", previous?.isLetter != true, previous?.isNumber != true,
+               next?.isLetter == true || next?.isNumber == true {
+                continue // A leading elision such as 'tis or '90s, as VoiceTiming reads it.
+            }
             if character == open.last {
                 open.removeLast()
             } else if let closing = openingQuotes[character] {

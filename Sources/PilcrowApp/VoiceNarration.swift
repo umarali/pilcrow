@@ -180,6 +180,7 @@ final class VoiceNarration {
             let anchor = timing.audioStart
             voiceLog.notice("First microphone buffer at uptime \(hostSeconds, privacy: .public); input latency \(latency, privacy: .public) s; segment anchor \(anchor, privacy: .public)")
             let segment = prepared ?? makeSegment(model)
+            let needsPreparation = prepared == nil
             prepared = nil
             let conversion: VoiceAudio.Conversion
             do {
@@ -190,6 +191,15 @@ final class VoiceNarration {
                 return
             }
             currentSegment = segment
+            if needsPreparation {
+                // Later segments get the same limit as warm-up. A failure ends the segment as an analyzer
+                // failure, as a failed prepare inside run did, unless something already ended it.
+                do { _ = try await Self.prepare(segment, in: format, within: Self.preparationLimit) }
+                catch {
+                    guard !Task.isCancelled else { return }
+                    segment.abort()
+                }
+            }
             let outcome = await segment.run(conversion, format: format, timing: timing)
             guard !Task.isCancelled else { return }
             if case .drainTimedOut = outcome {
@@ -223,6 +233,8 @@ final class VoiceNarration {
     @MainActor
     private final class PreparationWaiter {
         var continuation: CheckedContinuation<AVAudioFormat, Error>?
+        /// The format and prepare calls. Cancelled when the caller gives up, in case Speech listens.
+        var worker: Task<Void, Never>?
 
         /// Returns false once an earlier outcome has resumed the caller.
         @discardableResult
@@ -234,10 +246,12 @@ final class VoiceNarration {
         }
     }
 
-    /// Speech can hang while choosing a format or preparing, and it ignores cancellation.
-    /// Gives up after `limit` or on cancellation. A format that arrives later is not prepared, and a
-    /// preparation that finishes later is cancelled; neither reaches the session.
-    static func prepare(_ segment: some AnalyzerPreparation, within limit: Duration) async throws -> AVAudioFormat {
+    /// Speech can hang while choosing a format or preparing, and it often ignores cancellation.
+    /// Gives up after `limit` or on cancellation, and passes the cancellation on to that work.
+    /// A format that arrives later is not prepared, and a preparation that finishes later is
+    /// cancelled; neither reaches the session. Later segments pass the session's `format`.
+    static func prepare(_ segment: some AnalyzerPreparation, in known: AVAudioFormat? = nil,
+                        within limit: Duration) async throws -> AVAudioFormat {
         let waiter = PreparationWaiter()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -246,12 +260,14 @@ final class VoiceNarration {
                     try await Task.sleep(for: limit)
                     if waiter.resume(with: .failure(VoiceFailure.analyzer)) {
                         voiceLog.notice("Speech analyzer preparation timed out")
+                        waiter.worker?.cancel()
                     }
                 }
-                Task { @MainActor in
+                waiter.worker = Task { @MainActor in
                     let result: Result<AVAudioFormat, Error>
                     do {
-                        guard let format = await segment.preferredFormat() else { throw VoiceFailure.analyzer }
+                        let found: AVAudioFormat? = if let known { known } else { await segment.preferredFormat() }
+                        guard let format = found else { throw VoiceFailure.analyzer }
                         // The caller has given up, so don't load the model for a session that has ended.
                         guard waiter.continuation != nil else {
                             deadline.cancel()
@@ -267,7 +283,9 @@ final class VoiceNarration {
                 }
             }
         } onCancel: {
-            Task { @MainActor in waiter.resume(with: .failure(CancellationError())) }
+            Task { @MainActor in
+                if waiter.resume(with: .failure(CancellationError())) { waiter.worker?.cancel() }
+            }
         }
     }
 
