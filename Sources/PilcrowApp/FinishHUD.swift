@@ -65,10 +65,11 @@ final class FinishedCapture {
             }
             let item = try await outbox.route(approval, destination: destination, project: project, shellPath: shellPath)
             if destination.command != nil {
-                guard let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else {
+                let script = item.appendingPathComponent("send.command")
+                guard let terminal = SendTerminal.application(for: script, in: NSWorkspace.shared) else {
                     throw DeliveryFailure("Couldn’t find Terminal. The capture was kept.")
                 }
-                _ = try await NSWorkspace.shared.open([item.appendingPathComponent("send.command")],
+                _ = try await NSWorkspace.shared.open([script],
                     withApplicationAt: terminal, configuration: NSWorkspace.OpenConfiguration())
             }
             log.notice("Delivery destination \(destination.rawValue, privacy: .public): succeeded")
@@ -120,6 +121,15 @@ final class FinishedCapture {
             .map { URL(fileURLWithPath: $0, isDirectory: true) }
     }
 
+}
+
+extension NSWorkspace: AppLookup {
+    /// Reads Info.plist on each send: `Bundle(url:)` caches it, and the app may update while Pilcrow runs.
+    func bundle(ofApplicationAt url: URL) -> AppBundle? {
+        guard let info = NSDictionary(contentsOf: url.appendingPathComponent("Contents/Info.plist")),
+              let identifier = info["CFBundleIdentifier"] as? String else { return nil }
+        return AppBundle(identifier: identifier, version: info["CFBundleShortVersionString"] as? String)
+    }
 }
 
 private final class ReceiptView: NSVisualEffectView {
