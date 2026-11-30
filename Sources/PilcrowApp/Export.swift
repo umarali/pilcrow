@@ -79,7 +79,8 @@ actor ExportStore {
 
     /// Recovery copies expire after 24 hours, like outbox captures: launch and the hourly pass
     /// remove expired ones and Clear removes them all. The copy Review holds stays, and so does
-    /// any folder another running Pilcrow has locked. Returns false when a removal failed.
+    /// any folder another running Pilcrow has locked. Returns false when a removal failed,
+    /// including an eligible folder that could not be opened.
     @discardableResult
     func removeStale(now: Date = Date(), clearAll: Bool = false, keeping held: URL? = nil) -> Bool {
         var removedAll = true
@@ -94,10 +95,16 @@ actor ExportStore {
         for folder in candidates {
             // Our own folders are locked, so only other runs' folders get this far.
             guard let expires = Self.expires(folder.lastPathComponent),
-                  !expires || clearAll || isExpired(folder, now: now),
-                  let descriptor = lockOwnedDirectory(folder) else { continue }
-            if !remove(folder, lockedBy: descriptor) { removedAll = false }
-            close(descriptor)
+                  !expires || clearAll || isExpired(folder, now: now) else { continue }
+            switch FolderLock.acquire(folder) {
+            case .locked(let descriptor):
+                if !remove(folder, lockedBy: descriptor) { removedAll = false }
+                close(descriptor)
+            case .skipped: continue
+            case .failed:
+                log.error("Could not open a temporary export to remove it")
+                removedAll = false
+            }
         }
         return removedAll
     }
@@ -107,9 +114,12 @@ actor ExportStore {
         if !folders.isEmpty { return true }
         guard let candidates = try? files.contentsOfDirectory(at: temporary, includingPropertiesForKeys: nil) else { return false }
         return candidates.contains { folder in
-            guard Self.expires(folder.lastPathComponent) != nil, let descriptor = lockOwnedDirectory(folder) else { return false }
-            close(descriptor)
-            return true
+            guard Self.expires(folder.lastPathComponent) != nil else { return false }
+            switch FolderLock.acquire(folder) {
+            case .locked(let descriptor): close(descriptor); return true
+            case .failed: return true // Clear stays available to retry what it could not remove.
+            case .skipped: return false
+            }
         }
     }
 

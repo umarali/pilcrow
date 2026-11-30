@@ -25,6 +25,32 @@ enum Retention {
     }
 }
 
+/// Opening a capture folder that Clear or retention would remove. A symlink, a non-directory,
+/// another owner or another running Pilcrow's lock is a deliberate skip. Any other failure
+/// leaves private data on disk, so the caller reports it.
+enum FolderLock {
+    case locked(Int32)
+    case skipped
+    case failed
+
+    static func acquire(_ url: URL) -> FolderLock {
+        var named = stat()
+        if lstat(url.path, &named) != 0 { return errno == ENOENT ? .skipped : .failed }
+        guard named.st_mode & S_IFMT == S_IFDIR, named.st_uid == geteuid() else { return .skipped }
+        let descriptor = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { return [ENOENT, ELOOP, ENOTDIR].contains(errno) ? .skipped : .failed }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0 else { close(descriptor); return .failed }
+        guard info.st_uid == geteuid() else { close(descriptor); return .skipped }
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+            let error = errno
+            close(descriptor)
+            return error == EWOULDBLOCK ? .skipped : .failed
+        }
+        return .locked(descriptor)
+    }
+}
+
 /// Only the App calls this store. An injectable root also allows disposable
 /// filesystem probes without touching Application Support.
 actor OutboxStore {
@@ -193,14 +219,14 @@ actor OutboxStore {
         defer { close(rootDescriptor) }
         guard let candidates = try? files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return false }
         return candidates.contains { item in
-            var info = stat()
-            guard lstat(item.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
-                  info.st_uid == geteuid() else { return false }
             let name = item.lastPathComponent
             let id = name.hasPrefix(".discarded-") ? String(name.dropFirst(".discarded-".count)) : name
-            guard UUID(uuidString: id) != nil, let descriptor = lockDirectory(item) else { return false }
-            close(descriptor)
-            return true
+            guard UUID(uuidString: id) != nil else { return false }
+            switch FolderLock.acquire(item) {
+            case .locked(let descriptor): close(descriptor); return true
+            case .failed: return true // Clear stays available to retry what it could not remove.
+            case .skipped: return false
+            }
         }
     }
 
@@ -218,7 +244,10 @@ actor OutboxStore {
         var failed = false
         for item in candidates where item.lastPathComponent != held?.uuidString {
             var info = stat()
-            guard lstat(item.path, &info) == 0 else { continue }
+            guard lstat(item.path, &info) == 0 else {
+                if errno != ENOENT { failed = true }
+                continue
+            }
             let candidate = DeliveryText.RetentionCandidate(
                 name: item.lastPathComponent, isDirectory: info.st_mode & S_IFMT == S_IFDIR,
                 isSymlink: info.st_mode & S_IFMT == S_IFLNK, isOwnedByUser: info.st_uid == geteuid(),
@@ -227,8 +256,14 @@ actor OutboxStore {
             let discardedID = item.lastPathComponent.hasPrefix(".discarded-")
                 ? UUID(uuidString: String(item.lastPathComponent.dropFirst(".discarded-".count))) : nil
             guard DeliveryText.shouldRemove(candidate, now: now, clearAll: clearAll) ||
-                    (discardedID != nil && candidate.isDirectory && !candidate.isSymlink && candidate.isOwnedByUser),
-                  let descriptor = lockDirectory(item) else { continue }
+                    (discardedID != nil && candidate.isDirectory && !candidate.isSymlink && candidate.isOwnedByUser)
+            else { continue }
+            let descriptor: Int32
+            switch FolderLock.acquire(item) {
+            case .locked(let locked): descriptor = locked
+            case .skipped: continue
+            case .failed: failed = true; continue
+            }
             defer { close(descriptor) }
             var locked = stat()
             var named = stat()

@@ -278,6 +278,63 @@ final class StorageTests: XCTestCase {
         XCTAssertFalse(has)
     }
 
+    /// A correctly named copy from an earlier run that can't be opened still holds private data.
+    /// Clear must say it failed and stay available; only unsafe names, symlinks and another
+    /// running Pilcrow's lock are deliberate skips.
+    func testClearReportsARecoveryCopyItCannotOpen() async throws {
+        let unreadable = try folder("pilcrow-recovery-" + UUID().uuidString)
+        try Data("synthetic message".utf8).write(to: unreadable.appendingPathComponent("message-for-agent.md"))
+        let clearable = try folder("pilcrow-recovery-" + UUID().uuidString)
+        XCTAssertEqual(chmod(unreadable.path, 0), 0)
+        defer { chmod(unreadable.path, 0o700) }
+
+        let exports = ExportStore(temporary: scratch)
+        let removed = await exports.removeStale(clearAll: true)
+        XCTAssertFalse(removed, "Clear must not report success while a copy remains")
+        XCTAssertFalse(exists(clearable))
+        XCTAssertTrue(exists(unreadable))
+        let has = await exports.hasRecoveryCopies()
+        XCTAssertTrue(has, "Clear stays available for a retry")
+
+        XCTAssertEqual(chmod(unreadable.path, 0o700), 0)
+        let retried = await exports.removeStale(clearAll: true)
+        XCTAssertTrue(retried)
+        XCTAssertFalse(exists(unreadable))
+    }
+
+    func testClearReportsAnOutboxCaptureItCannotOpen() async throws {
+        let root = scratch.appendingPathComponent("Pilcrow/Outbox")
+        let store = OutboxStore(root: root)
+        let unreadable = UUID(), clearable = UUID()
+        for id in [unreadable, clearable] {
+            _ = try await store.prepare(id)
+            await store.releaseExport(id)
+        }
+        let locked = store.folder(for: unreadable)
+        try Data("synthetic message".utf8).write(to: locked.appendingPathComponent("message-for-agent.md"))
+        XCTAssertEqual(chmod(locked.path, 0), 0)
+        defer { chmod(locked.path, 0o700) }
+
+        do {
+            try await store.prune(clearAll: true)
+            XCTFail("Clear must not report success while a capture remains")
+        } catch {}
+        XCTAssertFalse(exists(store.folder(for: clearable)))
+        XCTAssertTrue(exists(locked))
+        let has = await store.hasClearableCaptures()
+        XCTAssertTrue(has, "Clear stays available for a retry")
+
+        // Another running Pilcrow's lock is a deliberate skip, not a failure.
+        XCTAssertEqual(chmod(locked.path, 0o700), 0)
+        let descriptor = open(locked.path, O_RDONLY | O_DIRECTORY)
+        XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
+        try await store.prune(clearAll: true)
+        XCTAssertTrue(exists(locked))
+        close(descriptor)
+        try await store.prune(clearAll: true)
+        XCTAssertFalse(exists(locked))
+    }
+
     /// A recovery copy exists because the outbox save failed, so Settings offers Clear
     /// for recovery copies even when the outbox is empty or missing.
     func testSettingsOffersClearForRecoveryCopies() async throws {
