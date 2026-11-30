@@ -12,7 +12,7 @@ struct ScreenAccessSystem {
     static var live: Self {
         Self(preflight: CGPreflightScreenCaptureAccess, request: CGRequestScreenCaptureAccess, openPrivacySettings: {
             if let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                NSWorkspace.shared.open(settings)
+                Workspace.open(settings)
             }
         }, defaults: .standard)
     }
@@ -265,7 +265,7 @@ final class Permissions {
         let access = AVCaptureDevice.authorizationStatus(for: .audio)
         if access == .denied || access == .restricted {
             if let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
-                NSWorkspace.shared.open(settings)
+                Workspace.open(settings)
             }
             return
         }
@@ -364,11 +364,8 @@ final class Permissions {
         reopening = true
         reopenFailed = false
         updateRow()
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.createsNewApplicationInstance = true
         willReopen()
-        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { app, error in
-            let opened = app != nil && error == nil
+        Workspace.relaunch { opened in
             Task { @MainActor in
                 if opened {
                     NSApp.terminate(nil)

@@ -238,7 +238,7 @@ final class ApprovalPreview: NSObject, NSWindowDelegate, NSToolbarDelegate, Revi
         catch { window.subtitle = "Couldn’t copy capture"; statusChanged(window.subtitle) }
     }
 
-    @objc private func showInFinder() { NSWorkspace.shared.activateFileViewerSelecting([capture.approval.folder]) }
+    @objc private func showInFinder() { Workspace.reveal(capture.approval.folder) }
 
     @objc private func projectMenu(_ sender: NSButton) {
         guard !isSending, let raw = sender.identifier?.rawValue else { return }

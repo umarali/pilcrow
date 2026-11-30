@@ -500,7 +500,7 @@ final class ReviewAndClearTests: XCTestCase {
     @MainActor
     func testSendResolvesTheTerminalOffMainThenHandsOff() async throws {
         let store = OutboxStore(root: root)
-        // A path that doesn't exist, so even a handoff that bypassed the fake can't launch anything.
+        // A path that doesn't exist. A bypassed fake would also meet Workspace's test guard.
         let ghostty = scratch.appendingPathComponent("Missing/Ghostty.app", isDirectory: true)
         let lookup = RecordingApps(handler: ghostty)
         final class Handoffs { var opened: [(URL, URL)] = [] }

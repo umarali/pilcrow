@@ -48,7 +48,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         model.reopen = { [weak self] in self?.permissions.reopen() }
         model.showCaptures = { [weak self] in
             guard let self else { return }
-            NSWorkspace.shared.activateFileViewerSelecting([self.outbox.root])
+            Workspace.reveal(self.outbox.root)
         }
         model.clearCaptures = clear
         permissions.changed = { [weak self] in self?.refreshAccess() }
@@ -86,7 +86,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
 
     func show() {
         if !window.isVisible {
-            if let frontmost = NSWorkspace.shared.frontmostApplication, frontmost != .current { previousApp = frontmost }
+            if let frontmost = Workspace.frontmostApplication, frontmost != .current { previousApp = frontmost }
             window.center()
             scheduleResize()
         }

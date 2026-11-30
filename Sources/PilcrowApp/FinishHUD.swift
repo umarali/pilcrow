@@ -27,10 +27,7 @@ final class FinishedCapture {
 
     init(approval: ApprovalExport, outbox: OutboxStore, exports: ExportStore, shellPath: String, published: Bool,
          apps: any AppLookup & Sendable = WorkspaceApps(),
-         handoff: @escaping @MainActor (_ script: URL, _ terminal: URL) async throws -> Void = { script, terminal in
-             _ = try await NSWorkspace.shared.open([script], withApplicationAt: terminal,
-                                                   configuration: NSWorkspace.OpenConfiguration())
-         }) {
+         handoff: @escaping @MainActor (_ script: URL, _ terminal: URL) async throws -> Void = Workspace.open) {
         self.approval = approval
         self.outbox = outbox
         self.exports = exports
@@ -184,10 +181,10 @@ final class FinishedCapture {
 
 /// LaunchServices for a Review send, usable off the main actor.
 struct WorkspaceApps: AppLookup, Sendable {
-    func urlForApplication(toOpen url: URL) -> URL? { NSWorkspace.shared.urlForApplication(toOpen: url) }
+    func urlForApplication(toOpen url: URL) -> URL? { Workspace.application(toOpen: url) }
 
     func urlForApplication(withBundleIdentifier bundleIdentifier: String) -> URL? {
-        NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier)
+        Workspace.application(withBundleIdentifier: bundleIdentifier)
     }
 
     /// Reads Info.plist on each send: `Bundle(url:)` caches it, and the app may update while Pilcrow runs.
