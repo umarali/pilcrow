@@ -84,7 +84,9 @@ struct VoiceTiming {
                     prefix.append(token)
                 }
             } else {
-                // A leading straight apostrophe is usually an elision such as 'tis or '90s, not a quote.
+                // A leading straight apostrophe is usually an elision such as 'tis or '90s, so a lone quote
+                // mark after it opens a quote of its own. Fix-line cleanup pairs it with a closing apostrophe
+                // attached to a later word, as in 'um wait'; attached quotes stay with their words either way.
                 if token.text.first == "\"" { openQuotes.insert("\"") }
                 if let last = token.text.last, straightQuotes.contains(last) { openQuotes.remove(last) }
                 prefix.append(token)
