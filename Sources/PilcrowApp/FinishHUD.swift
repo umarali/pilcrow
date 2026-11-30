@@ -55,7 +55,8 @@ final class FinishedCapture {
         guard !isSending, !isDiscarded else { throw DeliveryFailure("Capture unavailable") }
         isSending = true
         defer { isSending = false }
-        let retentionFailed = !(await outbox.pruneBeforeSend(keeping: approval.id))
+        // Review holds this capture, so retention keeps it.
+        let retentionFailed = !(await outbox.pruneBeforeSend())
         do {
             if !published {
                 _ = try await outbox.create(approval, imageData: approval.imageData,
@@ -109,6 +110,27 @@ final class FinishedCapture {
         defer { isSending = false }
         if stagedOutbox { try await outbox.finishDiscard(approval.id); stagedOutbox = false }
         if stagedRecovery { await exports.discard(approval.folder); stagedRecovery = false }
+    }
+
+    /// Protect this capture's files before Review shows it, against retention here and in any
+    /// other running Pilcrow, until `release`. False once retention or Clear removed them.
+    /// A words-only capture that never had a folder is still available.
+    func hold() async -> Bool {
+        guard approval.folder != outbox.folder(for: approval.id) else {
+            return await outbox.hold(approval.id, requireItem: published || !approval.attachments.isEmpty)
+        }
+        guard await exports.hold(approval.folder) else { return false }
+        // A send publishes this recovery copy to the outbox; hold that item as well.
+        guard await outbox.hold(approval.id, requireItem: false) else {
+            await exports.release(approval.folder)
+            return false
+        }
+        return true
+    }
+
+    func release() async {
+        if approval.folder != outbox.folder(for: approval.id) { await exports.release(approval.folder) }
+        await outbox.release(approval.id)
     }
 
     /// False once retention or Clear removed this capture's folder.

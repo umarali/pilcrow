@@ -42,7 +42,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var retention: Task<Void, Never>?
     private var clearingSent = false
     private var quitting = false
-    private var deliveryBusy: Bool { finishedCapture?.isSending == true || preview?.isSending == true }
+    /// Review waits for the store to protect its capture before it shows.
+    private var openingReview = false
+    private var deliveryBusy: Bool { openingReview || finishedCapture?.isSending == true || preview?.isSending == true }
     private var displayLayout: [CGDirectDisplayID: DisplayLayout] = [:]
     private var checkingStart = false
     private var finishing = false
@@ -309,16 +311,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// The hourly pass. A capture Review has open stays until Review closes.
+    /// The hourly pass. Review holds its capture through the stores, so it stays until Review closes.
     private func removeExpiredCaptures() async {
         let last = finishedCapture
         let lastWasStored = await last?.isStored() == true
-        // Each prune reads the capture Review holds as it starts. Review opened while that prune
-        // runs, a few milliseconds, can still lose its files.
-        if !(await outbox.pruneBeforeSend(keeping: preview?.capture.approval.id)) {
+        if !(await outbox.pruneBeforeSend()) {
             stateLog.error("Outbox retention: failed on the hourly pass")
         }
-        await exports.removeStale(keeping: preview?.capture.approval.folder)
+        await exports.removeStale()
         // Forget a last capture this pass removed, so Review never opens without its files.
         guard let last, lastWasStored, !(await last.isStored()),
               finishedCapture === last, preview?.capture !== last else { return }
@@ -343,14 +343,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         else { review(capture) }
     }
 
+    /// Review shows only a capture the stores now protect. One that retention or Clear
+    /// already removed is unavailable and forgotten.
     private func review(_ capture: FinishedCapture) {
-        guard !capture.isSending else { return }
-        let preview = ApprovalPreview(capture: capture,
-            statusChanged: { [weak self] in self?.showResult($0) },
-            discarded: { [weak self] in self?.captureDiscarded(capture) },
-            finished: { [weak self] in self?.preview = nil })
-        self.preview = preview
-        preview.show()
+        guard !capture.isSending, !openingReview else { return }
+        if let preview { preview.bringForward(); return }
+        openingReview = true
+        Task {
+            let held = await capture.hold()
+            openingReview = false
+            guard held else {
+                if finishedCapture === capture { finishedCapture = nil }
+                showResult("Capture no longer available")
+                return
+            }
+            let preview = ApprovalPreview(capture: capture,
+                statusChanged: { [weak self] in self?.showResult($0) },
+                discarded: { [weak self] in self?.captureDiscarded(capture) },
+                finished: { [weak self] in
+                    self?.preview = nil
+                    Task { await capture.release() }
+                })
+            self.preview = preview
+            preview.show()
+        }
     }
 
     private func captureDiscarded(_ capture: FinishedCapture) {
@@ -440,7 +456,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         preview?.cancel()
         Task {
             defer { clearingSent = false; settings?.refreshCaptures() }
-            // Review is closed, so no recovery copy is held either.
+            // Review is closed. Clear also lets go of its hold, even before the close's release runs.
             let recoveryCleared = await exports.removeStale(clearAll: true)
             let outboxCleared = (try? await outbox.prune(clearAll: true)) != nil
             if recoveryCleared && outboxCleared {
