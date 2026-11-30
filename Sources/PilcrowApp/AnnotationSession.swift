@@ -453,7 +453,7 @@ final class AnnotationSession {
         do {
             folder = try await outbox.prepare(id)
         } catch {
-            do { folder = try await exports.prepare() }
+            do { folder = try await exports.prepare(id) }
             catch {
                 stateLog.error("Could not prepare a recovery export folder")
                 // Text can still be copied even when no storage is writable.

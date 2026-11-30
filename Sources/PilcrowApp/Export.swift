@@ -20,8 +20,10 @@ actor ExportStore {
         self.temporary = temporary
     }
 
-    func prepare() throws -> URL {
-        let folder = temporary.appendingPathComponent("pilcrow-recovery-" + UUID().uuidString, isDirectory: true)
+    /// The folder is named after the capture, so Clear counts a capture kept both here and in
+    /// the outbox once.
+    func prepare(_ id: UUID = UUID()) throws -> URL {
+        let folder = temporary.appendingPathComponent("pilcrow-recovery-" + id.uuidString, isDirectory: true)
         try files.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         guard let descriptor = lockOwnedDirectory(folder) else { throw Export.Failure.directory }
         folders[folder] = descriptor
@@ -85,7 +87,7 @@ actor ExportStore {
             folder = approval.folder
             retain(folder)
         } else {
-            folder = try prepare()
+            folder = try prepare(approval.id)
             // Keep even a partial recovery on error; the original is also retained.
             retain(folder)
             for (attachment, bytes) in zip(approval.attachments, approval.imageData) {
@@ -120,13 +122,13 @@ actor ExportStore {
         // This run's own folders were handled above; the rest belong to other runs.
         let own = Set(folders.keys.map(\.lastPathComponent) + staged.values.map(\.lastPathComponent))
         for folder in candidates where !own.contains(folder.lastPathComponent) {
-            guard let expires = Self.expires(folder.lastPathComponent),
+            guard let (expires, id) = Self.parse(folder.lastPathComponent),
                   !expires || clearAll || isExpired(folder, now: now) else { continue }
             switch FolderLock.acquire(folder) {
             case .locked(let descriptor):
                 if !remove(folder, lockedBy: descriptor) { left.failed = true }
                 close(descriptor)
-            case .busy: left.busy += 1
+            case .busy: left.busy.insert(id)
             case .skipped: continue
             case .failed:
                 log.error("Could not open a temporary export to remove it")
@@ -141,7 +143,7 @@ actor ExportStore {
         if !folders.isEmpty { return true }
         guard let candidates = try? files.contentsOfDirectory(at: temporary, includingPropertiesForKeys: nil) else { return false }
         return candidates.contains { folder in
-            guard Self.expires(folder.lastPathComponent) != nil else { return false }
+            guard Self.parse(folder.lastPathComponent) != nil else { return false }
             switch FolderLock.acquire(folder) {
             case .locked(let descriptor): close(descriptor); return true
             // Clear stays available to retry what it could not remove or another Pilcrow is using.
@@ -152,10 +154,11 @@ actor ExportStore {
     }
 
     /// Recovery copies expire. Older temporary exports and interrupted discards go at once.
-    private static func expires(_ name: String) -> Bool? {
+    /// The ID is the capture's for a recovery copy from this version on.
+    private static func parse(_ name: String) -> (expires: Bool, id: UUID)? {
         for (prefix, expires) in [("pilcrow-recovery-", true), (".discarded-pilcrow-recovery-", false), ("pilcrow-", false)] {
             if name.hasPrefix(prefix), let uuid = UUID(uuidString: String(name.dropFirst(prefix.count))),
-               name == prefix + uuid.uuidString { return expires }
+               name == prefix + uuid.uuidString { return (expires, uuid) }
         }
         return nil
     }

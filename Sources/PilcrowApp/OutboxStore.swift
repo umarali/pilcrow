@@ -70,20 +70,22 @@ enum FolderLock {
 /// Settings keeps Clear available so it can be tried again once the other Pilcrow lets go.
 struct Leftovers: Equatable, Sendable {
     var failed = false
-    /// Folders another running Pilcrow is using.
-    var busy = 0
+    /// Captures another running Pilcrow is using, by ID: a capture it keeps both as a recovery
+    /// copy and in the outbox counts once.
+    var busy: Set<UUID> = []
 
-    var isEmpty: Bool { !failed && busy == 0 }
+    var isEmpty: Bool { !failed && busy.isEmpty }
 
     func adding(_ other: Leftovers) -> Leftovers {
-        Leftovers(failed: failed || other.failed, busy: busy + other.busy)
+        Leftovers(failed: failed || other.failed, busy: busy.union(other.busy))
     }
 
     /// The ¶ menu line after an explicit Clear.
     var report: String {
         if failed { return "Couldn’t clear some recent captures" }
-        if busy == 0 { return "Cleared recent captures" }
-        return "Couldn’t clear \(busy) \(busy == 1 ? "capture" : "captures") another Pilcrow is using"
+        if busy.isEmpty { return "Cleared recent captures" }
+        return busy.count == 1 ? "Couldn’t clear 1 capture another Pilcrow is using"
+            : "Couldn’t clear \(busy.count) captures another Pilcrow is using"
     }
 }
 
@@ -393,13 +395,14 @@ actor OutboxStore {
             guard DeliveryText.shouldRemove(candidate, now: now, clearAll: clearAll) ||
                     (discardedID != nil && candidate.isDirectory && !candidate.isSymlink && candidate.isOwnedByUser)
             else { continue }
+            // Only UUID names and discarded folders get here.
+            guard let id = discardedID ?? UUID(uuidString: item.lastPathComponent) else { continue }
             // This app's own export or discard in progress finishes on its own.
-            if let id = discardedID ?? UUID(uuidString: item.lastPathComponent),
-               exporting[id] != nil || discarded[id] != nil { continue }
+            if exporting[id] != nil || discarded[id] != nil { continue }
             let descriptor: Int32
             switch FolderLock.acquire(item) {
             case .locked(let locked): descriptor = locked
-            case .busy: left.busy += 1; continue
+            case .busy: left.busy.insert(id); continue
             case .skipped: continue
             case .failed: left.failed = true; continue
             }

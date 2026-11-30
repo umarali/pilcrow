@@ -371,14 +371,15 @@ final class StorageTests: XCTestCase {
         XCTAssertTrue(exists(otherRun))
 
         // Another running Pilcrow keeps its own copy locked.
-        let locked = try folder("pilcrow-recovery-" + UUID().uuidString)
+        let lockedID = UUID()
+        let locked = try folder("pilcrow-recovery-" + lockedID.uuidString)
         let descriptor = open(locked.path, O_RDONLY | O_DIRECTORY)
         XCTAssertGreaterThanOrEqual(descriptor, 0)
         XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
         defer { close(descriptor) }
 
         removed = await exports.removeStale(clearAll: true)
-        XCTAssertEqual(removed, Leftovers(busy: 1), "Clear reports the copy another Pilcrow is using")
+        XCTAssertEqual(removed, Leftovers(busy: [lockedID]), "Clear reports the copy another Pilcrow is using")
         XCTAssertFalse(exists(held))
         XCTAssertFalse(exists(otherRun))
         XCTAssertTrue(exists(locked))
@@ -458,7 +459,7 @@ final class StorageTests: XCTestCase {
         let descriptor = open(locked.path, O_RDONLY | O_DIRECTORY)
         XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
         left = await store.prune(clearAll: true)
-        XCTAssertEqual(left, Leftovers(busy: 1))
+        XCTAssertEqual(left, Leftovers(busy: [unreadable]))
         XCTAssertTrue(exists(locked))
         close(descriptor)
         left = await store.prune(clearAll: true)

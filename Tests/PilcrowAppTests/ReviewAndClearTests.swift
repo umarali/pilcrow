@@ -121,10 +121,13 @@ final class ReviewAndClearTests: XCTestCase {
     }
 
     func testClearReportNamesWhatRemains() {
+        let one = UUID(), two = UUID()
         XCTAssertEqual(Leftovers().report, "Cleared recent captures")
-        XCTAssertEqual(Leftovers(busy: 2).report, "Couldn’t clear 2 captures another Pilcrow is using")
-        XCTAssertEqual(Leftovers(failed: true).adding(Leftovers(busy: 1)).report, "Couldn’t clear some recent captures")
-        XCTAssertEqual(Leftovers(busy: 1).adding(Leftovers(busy: 2)), Leftovers(busy: 3))
+        XCTAssertEqual(Leftovers(busy: [one]).report, "Couldn’t clear 1 capture another Pilcrow is using")
+        XCTAssertEqual(Leftovers(busy: [one, two]).report, "Couldn’t clear 2 captures another Pilcrow is using")
+        XCTAssertEqual(Leftovers(failed: true).adding(Leftovers(busy: [one])).report, "Couldn’t clear some recent captures")
+        XCTAssertEqual(Leftovers(busy: [one]).adding(Leftovers(busy: [one, two])), Leftovers(busy: [one, two]),
+                       "A capture both stores keep counts once")
     }
 
     // MARK: Review of a recovery copy while the outbox is unavailable
@@ -160,7 +163,7 @@ final class ReviewAndClearTests: XCTestCase {
         XCTAssertTrue(exists(item.appendingPathComponent("manifest.json")))
         XCTAssertEqual(lockState(item), "busy", "Review's hold now covers the published folder")
         let left = await other.prune(clearAll: true)
-        XCTAssertEqual(left, Leftovers(busy: 1))
+        XCTAssertEqual(left, Leftovers(busy: [id]))
         XCTAssertTrue(exists(item))
         await capture.release()
         XCTAssertEqual(lockState(item), "free")
@@ -469,6 +472,26 @@ final class ReviewAndClearTests: XCTestCase {
             XCTAssertEqual(held, .gone, "\(basis): the hold was granted after expiry")
             XCTAssertEqual(lockState(item), "free", "\(basis): the provisional lock is released")
         }
+    }
+
+    // MARK: Clear counts captures, not folders
+
+    /// Another Pilcrow shows a recovered capture it has since published, so it keeps both the
+    /// recovery folder and the outbox folder. Clear reports one capture.
+    @MainActor
+    func testClearCountsACaptureWithRecoveryAndOutboxFoldersOnce() async throws {
+        let otherOutbox = OutboxStore(root: root), otherExports = ExportStore(temporary: scratch)
+        let capture = try await recoveryCopy(store: otherOutbox, exports: otherExports)
+        let held = await capture.hold()
+        XCTAssertEqual(held, .held)
+        _ = try await capture.send(to: .clipboard, project: nil)
+
+        let (delegate, result, _) = delegate(outbox: OutboxStore(root: root), exports: ExportStore(temporary: scratch))
+        await delegate.clearSentCaptures()?.value
+        XCTAssertTrue(exists(capture.approval.folder))
+        XCTAssertTrue(exists(otherOutbox.folder(for: capture.approval.id)))
+        XCTAssertEqual(result.title, "Couldn’t clear 1 capture another Pilcrow is using")
+        await capture.release()
     }
 
     // MARK: Send hands off after an off-main lookup
