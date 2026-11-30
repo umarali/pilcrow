@@ -51,6 +51,8 @@ struct ReadmeDemoRenderer {
         }
     }
 
+    /// CheckoutPage is a SwiftUI view, so its layout constants belong to the main actor.
+    @MainActor
     private static func makeSession(pixelSize: Size) throws -> Session {
         let frame = Frame(id: Frame.ID(), capturedAt: 0, displayID: 1, boundsInPoints: CheckoutPage.size,
                           pixelSize: pixelSize, context: FrameContext(appName: "Safari", windowTitle: "Checkout – Acme Store"))

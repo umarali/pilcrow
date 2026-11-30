@@ -73,7 +73,7 @@ Click the receipt, or choose **Review last capture…** from the menu, to open *
 | **Show in Finder** | Reveals the capture folder |
 | **Discard** | Deletes the capture. It also clears the clipboard, unless you have copied something else since. |
 
-Esc or ⌘W closes Review and hides Pilcrow. Review only holds the last capture since Pilcrow launched. Captures expire after 24 hours, but one open in Review stays until you close it. Older captures are in the outbox folder.
+Esc or ⌘W closes Review and hides Pilcrow. Review only holds the last capture since Pilcrow launched. Captures expire after 24 hours, but one open in Review stays until you close it. Earlier captures from the last 24 hours are in the outbox folder.
 
 ## Settings
 

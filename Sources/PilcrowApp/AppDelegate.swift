@@ -308,15 +308,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// The hourly pass. A capture Review has open stays until Review closes.
     private func removeExpiredCaptures() async {
-        let held = preview?.capture
         let last = finishedCapture
         let lastWasStored = await last?.isStored() == true
-        if !(await outbox.pruneBeforeSend(keeping: held?.approval.id)) {
+        // Each prune reads the capture Review holds as it starts. Review opened while that prune
+        // runs, a few milliseconds, can still lose its files.
+        if !(await outbox.pruneBeforeSend(keeping: preview?.capture.approval.id)) {
             stateLog.error("Outbox retention: failed on the hourly pass")
         }
-        await exports.removeStale(keeping: held?.approval.folder)
+        await exports.removeStale(keeping: preview?.capture.approval.folder)
         // Forget a last capture this pass removed, so Review never opens without its files.
-        // `held` is read before the awaits: Review opened in those milliseconds can lose its files.
         guard let last, lastWasStored, !(await last.isStored()),
               finishedCapture === last, preview?.capture !== last else { return }
         finishedCapture = nil

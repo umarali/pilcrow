@@ -122,9 +122,11 @@ actor ExportStore {
         return nil
     }
 
+    /// A folder that is already gone counts as expired, so this run stops tracking it.
+    /// Removing a missing folder deletes nothing.
     private func isExpired(_ folder: URL, now: Date) -> Bool {
         var info = stat()
-        guard lstat(folder.path, &info) == 0 else { return false }
+        guard lstat(folder.path, &info) == 0 else { return errno == ENOENT }
         let created = Date(timeIntervalSince1970: Double(info.st_birthtimespec.tv_sec)
             + Double(info.st_birthtimespec.tv_nsec) / 1_000_000_000)
         return now.timeIntervalSince(created) > DeliveryText.retention

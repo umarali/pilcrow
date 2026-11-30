@@ -214,6 +214,30 @@ final class StorageTests: XCTestCase {
         XCTAssertTrue(exists(locked))
     }
 
+    /// Something else, such as the system's temporary-file cleaner, can delete this run's copy.
+    /// The next pass stops tracking it, so Review last capture and Clear let it go.
+    func testRetentionForgetsARecoveryCopySomethingElseDeleted() async throws {
+        let exports = ExportStore(temporary: scratch)
+        let gone = try await exports.prepare()
+        await exports.retain(gone)
+        let recent = try await exports.prepare()
+        await exports.retain(recent)
+        let otherRun = try folder("pilcrow-recovery-" + UUID().uuidString)
+        try FileManager.default.removeItem(at: gone)
+
+        let removed = await exports.removeStale()
+        XCTAssertTrue(removed)
+        var held = await exports.holds(gone)
+        XCTAssertFalse(held, "A copy that no longer exists is no longer tracked")
+        held = await exports.holds(recent)
+        XCTAssertTrue(held)
+        XCTAssertTrue(exists(recent), "A recent copy stays")
+        XCTAssertTrue(exists(otherRun), "A recent copy from another run stays")
+        await exports.removeStale(clearAll: true)
+        let has = await exports.hasRecoveryCopies()
+        XCTAssertFalse(has)
+    }
+
     /// A recovery copy exists because the outbox save failed, so Settings offers Clear
     /// for recovery copies even when the outbox is empty or missing.
     func testSettingsOffersClearForRecoveryCopies() async throws {

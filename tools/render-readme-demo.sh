@@ -13,7 +13,8 @@ set --
 for source in Sources/PilcrowApp/*.swift; do
   [ "$source" = Sources/PilcrowApp/main.swift ] || set -- "$@" "$source"
 done
-xcrun swiftc -parse-as-library -I "$CORE_BUILD/Modules" \
+# Match SwiftPM: the package name grants `package` access, and the app builds in Swift 6 mode.
+xcrun swiftc -parse-as-library -package-name pilcrow -swift-version 6 -I "$CORE_BUILD/Modules" \
   "$@" tools/render-readme-demo.swift "$CORE_BUILD"/PilcrowCore.build/*.swift.o \
   -o "$DEMO_SCRATCH/render-readme-demo"
 
