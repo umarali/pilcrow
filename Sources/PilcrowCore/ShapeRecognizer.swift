@@ -317,16 +317,16 @@ public enum ShapeRecognizer {
     private static func closesSecondLoop(_ ink: [Point], offsets: [Double], maximumTravel: Double) -> Bool {
         // A circle encloses the most area for its travel.
         guard let length = offsets.last, length >= 12 * .pi, maximumTravel >= 12 * .pi else { return false }
-        // About 1 pt apart, so a small loop beside a long outline is judged as it is on its own.
-        // Past 65,536 pt of travel the cap spreads samples wider. Up to 512 samples this is the
-        // whole check.
+        // Intervals of about 1 pt, so a small loop beside a long outline is judged as it is on its
+        // own. The cap is 65,536 intervals, 65,537 points including both ends, so past 65,536 pt
+        // of travel the intervals widen. Up to 512 intervals this is the whole check.
         let count = Int(min(65_536, ceil(length)))
         guard count > 512 else {
             return returnsAroundSecondLoop(ink, offsets: offsets, length: length, count: count,
                                            maximumTravel: maximumTravel, budget: .max) ?? false
         }
         // Ordinary ink visits at most a few nearby edges per sample. Ink that keeps doubling back
-        // within a few points visits hundreds, so past the budget use 512 samples, as v11 did.
+        // within a few points visits hundreds, so past the budget use 512 intervals, as v11 did.
         if let found = returnsAroundSecondLoop(ink, offsets: offsets, length: length, count: count,
                                                maximumTravel: maximumTravel, budget: min(16 * count, 131_072)) {
             return found
@@ -335,7 +335,8 @@ public enum ShapeRecognizer {
                                        maximumTravel: maximumTravel, budget: .max) ?? false
     }
 
-    /// Checks `count` evenly spaced samples. Returns nil after visiting `budget` nearby edges.
+    /// Checks the stroke at `count` even intervals, `count + 1` points including both ends.
+    /// Returns nil after visiting `budget` nearby edges.
     private static func returnsAroundSecondLoop(_ ink: [Point], offsets: [Double], length: Double, count: Int,
                                                 maximumTravel: Double, budget: Int) -> Bool? {
         let step = length / Double(count)
