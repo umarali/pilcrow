@@ -64,8 +64,10 @@ actor OutboxStore {
         }
         let item = folder(for: approval.id)
         if approval.folder != item, !files.fileExists(atPath: item.path) {
-            // Retry a partial publication using the retained recovery bytes.
+            // Retry a partial publication using the retained recovery bytes. The item's age,
+            // which retention reads, counts from Finish, not from this retry.
             _ = try prepare(approval.id)
+            try files.setAttributes([.creationDate: approval.finishedAt], ofItemAtPath: item.path)
         } else if exporting[approval.id] == nil,
                   !files.fileExists(atPath: item.appendingPathComponent("manifest.json").path),
                   let descriptor = lockDirectory(item) {
@@ -92,7 +94,8 @@ actor OutboxStore {
         try writeCommand(destination: destination, project: project, paths: paths,
                          messageURL: messageURL, item: item, shellPath: shellPath)
         // Attachments retain optional frame provenance and mark OCR on recovery and routing.
-        let manifest = OutboxManifest(id: approval.id, createdAt: Date(), destination: destination,
+        // MCP serves a capture for 24 hours from Finish, however late it is published.
+        let manifest = OutboxManifest(id: approval.id, createdAt: approval.finishedAt, destination: destination,
                                       text: approval.text, attachments: approval.attachments)
         try OutboxManifest.encoder().encode(manifest).write(to: item.appendingPathComponent("manifest.json"), options: .atomic)
         return item

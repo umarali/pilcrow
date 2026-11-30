@@ -108,11 +108,14 @@ struct ApprovalExport: Sendable {
     let hudAnchor: CGRect
     /// Uptime when Finish was pressed, before voice drain or capture wait.
     let finishStartedAt: TimeInterval
+    /// When Finish produced this capture. A later publication or send keeps it, so a retry
+    /// never gives MCP or the outbox a fresh 24 hours.
+    let finishedAt: Date
 
     func relocated(to folder: URL) -> ApprovalExport {
         ApprovalExport(id: id, folder: folder, text: text, attachments: attachments,
             imageData: imageData, marks: marks, spokenSummary: spokenSummary,
-            hudAnchor: hudAnchor, finishStartedAt: finishStartedAt)
+            hudAnchor: hudAnchor, finishStartedAt: finishStartedAt, finishedAt: finishedAt)
     }
 
     func imageURLs(in folder: URL) -> [URL] {

@@ -3,6 +3,7 @@ import Foundation
 import CoreGraphics
 import PilcrowCore
 @testable import PilcrowApp
+@testable import PilcrowMCP
 
 /// Disposable folders only: an injected outbox root and temporary directory, never the real ones.
 final class StorageTests: XCTestCase {
@@ -32,7 +33,7 @@ final class StorageTests: XCTestCase {
 
     private func approval(_ id: UUID, folder: URL) -> ApprovalExport {
         ApprovalExport(id: id, folder: folder, text: "Synthetic text", attachments: [], imageData: [], marks: [],
-                       spokenSummary: "", hudAnchor: .zero, finishStartedAt: 0)
+                       spokenSummary: "", hudAnchor: .zero, finishStartedAt: 0, finishedAt: Date())
     }
 
     // MARK: #5 · retention while Pilcrow runs
@@ -104,6 +105,45 @@ final class StorageTests: XCTestCase {
         XCTAssertFalse(exists(copy))
     }
 
+    // MARK: Review · a late retry keeps the Finish date
+
+    /// Review kept a failed capture open for 25 hours, then the outbox came back and the capture
+    /// was sent to a terminal agent. The retry must not give MCP clients another 24 hours.
+    func testLateRecoveryRetryStaysExpiredForMCP() async throws {
+        let root = scratch.appendingPathComponent("Pilcrow/Outbox")
+        let store = OutboxStore(root: root)
+        let exports = ExportStore(temporary: scratch)
+        let recovery = try await exports.prepare()
+        await exports.retain(recovery)
+        try Data("synthetic".utf8).write(to: recovery.appendingPathComponent("frame-1.png"))
+        try backdate(recovery, hours: 25)
+        let finishedAt = Date().addingTimeInterval(-25 * 60 * 60)
+        let id = UUID()
+        let late = ApprovalExport(id: id, folder: recovery, text: "Synthetic text",
+            attachments: [.init(name: "frame-1.png", kind: .frame)], imageData: [Data("synthetic".utf8)], marks: [],
+            spokenSummary: "", hudAnchor: .zero, finishStartedAt: 0, finishedAt: finishedAt)
+        let project = try folder("project")
+        _ = try await store.create(late, imageData: late.imageData, destination: .clipboard, project: nil, shellPath: "/bin/zsh")
+        let item = try await store.route(late, destination: .claudeCode, project: project, shellPath: "/bin/zsh")
+
+        let manifest = try OutboxManifest.decoder().decode(OutboxManifest.self,
+            from: Data(contentsOf: item.appendingPathComponent("manifest.json")))
+        XCTAssertEqual(manifest.createdAt.timeIntervalSince1970, finishedAt.timeIntervalSince1970, accuracy: 2,
+                       "The manifest keeps the Finish date")
+        let server = PilcrowMCP.Server(root: root)
+        let listed = try XCTUnwrap(server.handle(JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 1,
+            "method": "tools/call", "params": ["name": "pilcrow_get", "arguments": ["id": id.uuidString]]])))
+        let result = try XCTUnwrap((JSONSerialization.jsonObject(with: listed) as? [String: Any])?["result"] as? [String: Any])
+        XCTAssertEqual(result["isError"] as? Bool, true, "MCP must not serve a capture finished 25 hours ago")
+        let images = (result["content"] as? [[String: Any]] ?? []).filter { $0["type"] as? String == "image" }
+        XCTAssertTrue(images.isEmpty)
+
+        // Disk expiry also counts from Finish, so the next pass removes the retried item.
+        let pruned = await store.pruneBeforeSend()
+        XCTAssertTrue(pruned)
+        XCTAssertFalse(exists(item), "The retried item expires 24 hours after Finish, not after the retry")
+    }
+
     // MARK: #8 · message.md
 
     @MainActor
@@ -137,7 +177,7 @@ final class StorageTests: XCTestCase {
             text: DeliveryText.approved(coreText: message.text, failedImages: missing),
             attachments: Export.attachments(session: session, message: message, names: result.attachments, visibleText: [:]),
             imageData: result.attachments.compactMap { result.imageData[$0] }, marks: [], spokenSummary: "",
-            hudAnchor: .zero, finishStartedAt: 0)
+            hudAnchor: .zero, finishStartedAt: 0, finishedAt: Date())
         _ = try await store.create(approval, imageData: approval.imageData, destination: .clipboard, project: nil,
                                    shellPath: "/bin/zsh")
         let delivered = FinishedCapture(approval: approval, outbox: store, exports: ExportStore(temporary: scratch),

@@ -54,7 +54,7 @@ final class PilcrowColourTests: XCTestCase {
         let approval = ApprovalExport(id: UUID(), folder: folder, text: "Synthetic text", attachments: [], imageData: [],
                                       marks: [.init(number: 1, words: "Move this", thumbnail: nil),
                                               .init(number: 2, words: "And this", thumbnail: nil)],
-                                      spokenSummary: "", hudAnchor: .zero, finishStartedAt: 0)
+                                      spokenSummary: "", hudAnchor: .zero, finishStartedAt: 0, finishedAt: Date())
         let capture = FinishedCapture(approval: approval, outbox: OutboxStore(root: folder), exports: ExportStore(temporary: folder),
                                       shellPath: "/bin/zsh", published: false)
         for colour in PilcrowColour.allCases {

@@ -176,7 +176,7 @@ final class ExportCalibrationTests: XCTestCase {
             let message = MessageBuilder.build(session: session)
             let approval = ApprovalExport(id: UUID(), folder: source, text: message.text, attachments: [],
                                           imageData: [], marks: [], spokenSummary: "", hudAnchor: .zero,
-                                          finishStartedAt: 0)
+                                          finishStartedAt: 0, finishedAt: Date())
             let exports = ExportStore(temporary: parent)
             let recovered = try await exports.recover(approval)
             XCTAssertEqual(try Data(contentsOf: recovered.folder.appendingPathComponent("strokes.json")), bytes)
@@ -240,7 +240,7 @@ final class ExportCalibrationTests: XCTestCase {
                                                     withIntermediateDirectories: false)
             let approval = ApprovalExport(id: UUID(), folder: source, text: "Synthetic text", attachments: [],
                                           imageData: [], marks: [], spokenSummary: "", hudAnchor: .zero,
-                                          finishStartedAt: 0)
+                                          finishStartedAt: 0, finishedAt: Date())
             let exports = ExportStore(temporary: parent)
             let recovered = try await exports.recover(approval)
             XCTAssertTrue(FileManager.default.fileExists(atPath: recovered.folder.appendingPathComponent("message-for-agent.md").path))

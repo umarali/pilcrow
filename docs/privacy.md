@@ -23,7 +23,7 @@ Window titles and on-screen text can contain private information, such as docume
 
 ## Where it's stored
 
-Captures are saved in `~/Library/Application Support/Pilcrow/Outbox`, in folders only you can read. Pilcrow deletes captures older than 24 hours when it launches, every hour while it runs, when you finish a capture, and before a Review send. A capture you have open in Review stays until you close it. While Pilcrow is quit, older captures stay on disk until it next launches. The MCP server never serves a capture older than 24 hours. **Settings → Clear** deletes all captures now, and **Discard** in Review deletes one.
+Captures are saved in `~/Library/Application Support/Pilcrow/Outbox`, in folders only you can read. Pilcrow deletes captures older than 24 hours when it launches, every hour while it runs, when you finish a capture, and before a Review send. A capture you have open in Review stays until you close it. While Pilcrow is quit, older captures stay on disk until it next launches. The MCP server never serves a capture older than 24 hours. A capture's age counts from Finish, even when a later Review send saves it to the outbox. **Settings → Clear** deletes all captures now, and **Discard** in Review deletes one.
 
 If saving to the outbox fails, Pilcrow keeps a recovery copy in a private temporary folder named `pilcrow-recovery-<id>`, so the capture isn't lost. Pilcrow deletes recovery copies older than 24 hours at launch and every hour, keeping one you have open in Review. Clear deletes them all.
 
