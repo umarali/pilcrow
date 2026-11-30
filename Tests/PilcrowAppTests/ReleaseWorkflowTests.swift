@@ -93,6 +93,12 @@ final class ReleaseWorkflowTests: XCTestCase {
         XCTAssertEqual(order, order.sorted())
     }
 
+    func testReleaseStaysADraftUntilTheOwnerPublishesIt() throws {
+        let create = try XCTUnwrap(try workflow().components(separatedBy: "\n      - ")
+            .first { $0.contains("gh release create") })
+        XCTAssertTrue(create.contains("--draft"), "The owner checks the download before publishing")
+    }
+
     func testActionsArePinnedLikeCI() throws {
         let release = actions(in: try workflow())
         XCTAssertFalse(release.isEmpty)

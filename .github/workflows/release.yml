@@ -137,14 +137,14 @@ jobs:
           xcrun stapler validate "$app"
           (cd dist && shasum -a 256 "$zip" > "$zip.sha256")
           cat "dist/$zip.sha256"
-      - name: Publish the GitHub release
+      - name: Create the draft GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           gh release create "$GITHUB_REF_NAME" "dist/Pilcrow-$VERSION.zip" "dist/Pilcrow-$VERSION.zip.sha256" \
-            --title "Pilcrow $VERSION" --generate-notes
+            --title "Pilcrow $VERSION" --generate-notes --draft
       - name: Delete the temporary keychain
         if: always()
         run: |

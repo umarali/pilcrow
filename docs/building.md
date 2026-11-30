@@ -59,9 +59,10 @@ Pushing a tag such as `v0.1.0` runs the
 secrets and that the tag is `v` followed by `PilcrowCore.version`, then runs
 the tests and builds with `tools/build-app.sh` using the Developer ID identity.
 It notarizes and staples the app, checks the app unpacked from the final zip
-with `spctl` and `codesign`, and publishes `Pilcrow-0.1.0.zip` and its SHA-256
-as a GitHub Release with generated notes. The workflow has not run yet. Its
-first successful run completes [#1](https://github.com/umarali/pilcrow/issues/1).
+with `spctl` and `codesign`, and uploads `Pilcrow-0.1.0.zip` and its SHA-256
+to a draft GitHub Release with generated notes. Nothing is public until you
+publish the draft. The workflow has not run yet. Its first successful run and
+published release complete [#1](https://github.com/umarali/pilcrow/issues/1).
 
 ### Secrets
 
@@ -106,11 +107,14 @@ workflow never prints secret values.
    git push origin v0.1.0
    ```
 
-3. Follow the **Release** run in the Actions tab. When it passes, the release
-   is published. Edit its notes on GitHub if you want.
+3. Follow the **Release** run in the Actions tab. When it passes, it leaves a
+   draft release on the repository's **Releases** page.
+4. Download the zip from the draft and check it, as described below. Edit the
+   notes if you want, then choose **Publish release**.
 
-If a run fails before publishing, fix the cause and re-run it from the Actions
-tab. If the code needs a fix, delete the tag with `git push origin :v0.1.0`
+If a run fails before it creates the draft, fix the cause and re-run it from
+the Actions tab. A re-run stops if a release for the tag already exists, so
+delete the draft first. If the code needs a fix, delete the tag with `git push origin :v0.1.0`
 and `git tag -d v0.1.0`, then tag the fixed commit and push again.
 
 To check a download, put the zip and its `.sha256` file in one folder and run
