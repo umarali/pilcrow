@@ -210,7 +210,7 @@ final class SettingsTests: XCTestCase {
         let target = scratch.appendingPathComponent("target")
         try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
         try FileManager.default.createSymbolicLink(at: root.appendingPathComponent(UUID().uuidString), withDestinationURL: target)
-        try await store.prune(clearAll: true)
+        await store.prune(clearAll: true)
         available = await store.hasClearableCaptures()
         XCTAssertFalse(available)
         XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))

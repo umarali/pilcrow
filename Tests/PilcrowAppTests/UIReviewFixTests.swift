@@ -297,7 +297,7 @@ final class UIReviewFixTests: XCTestCase {
         XCTAssertTrue(staged)
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
         let hidden = root.appendingPathComponent(".discarded-" + id.uuidString)
-        try await store.prune(clearAll: true)
+        await store.prune(clearAll: true)
         XCTAssertEqual(try Data(contentsOf: hidden.appendingPathComponent("payload")), Data("synthetic".utf8))
         try await store.finishDiscard(id)
         XCTAssertFalse(FileManager.default.fileExists(atPath: hidden.path))

@@ -45,10 +45,12 @@ actor ExportStore {
 
     func holds(_ folder: URL) -> Bool { folders[folder] != nil }
 
-    /// Protect a copy before Review shows it, until `release`. False when it is already gone.
-    func hold(_ folder: URL) -> Bool {
+    /// Protect a copy before Review shows it, until `release`. False when it is already gone or,
+    /// for a first hold, past 24 hours; a hold taken earlier keeps it past that.
+    func hold(_ folder: URL, now: Date = Date()) -> Bool {
         var info = stat()
         guard folders[folder] != nil, staged[folder] == nil, lstat(folder.path, &info) == 0 else { return false }
+        if held[folder] == nil, isExpired(folder, now: now) { return false }
         held[folder, default: 0] += 1
         return true
     }
@@ -94,35 +96,38 @@ actor ExportStore {
 
     /// Recovery copies expire after 24 hours, like outbox captures: launch and the hourly pass
     /// remove expired ones and Clear removes them all. The copy Review holds stays until Clear,
-    /// which runs after Review closes, and so does any folder another running Pilcrow has locked.
-    /// Returns false when a removal failed, including an eligible folder that could not be opened.
+    /// which runs after Review closes. A copy another running Pilcrow has locked stays too, and
+    /// counts as busy. A removal that failed, including an eligible folder that could not be
+    /// opened, counts as failed.
     @discardableResult
-    func removeStale(now: Date = Date(), clearAll: Bool = false) -> Bool {
-        var removedAll = true
+    func removeStale(now: Date = Date(), clearAll: Bool = false) -> Leftovers {
+        var left = Leftovers()
         if clearAll { held.removeAll() }
         for folder in Array(folders.keys) where held[folder] == nil && (clearAll || isExpired(staged[folder] ?? folder, now: now)) {
             discard(folder)
-            if folders[folder] != nil { removedAll = false }
+            if folders[folder] != nil { left.failed = true }
         }
         guard let candidates = try? files.contentsOfDirectory(at: temporary, includingPropertiesForKeys: nil) else {
             log.error("Could not list the temporary export directory")
-            return false
+            return Leftovers(failed: true)
         }
-        for folder in candidates {
-            // Our own folders are locked, so only other runs' folders get this far.
+        // This run's own folders were handled above; the rest belong to other runs.
+        let own = Set(folders.keys.map(\.lastPathComponent) + staged.values.map(\.lastPathComponent))
+        for folder in candidates where !own.contains(folder.lastPathComponent) {
             guard let expires = Self.expires(folder.lastPathComponent),
                   !expires || clearAll || isExpired(folder, now: now) else { continue }
             switch FolderLock.acquire(folder) {
             case .locked(let descriptor):
-                if !remove(folder, lockedBy: descriptor) { removedAll = false }
+                if !remove(folder, lockedBy: descriptor) { left.failed = true }
                 close(descriptor)
+            case .busy: left.busy += 1
             case .skipped: continue
             case .failed:
                 log.error("Could not open a temporary export to remove it")
-                removedAll = false
+                left.failed = true
             }
         }
-        return removedAll
+        return left
     }
 
     /// The Settings footer reads metadata only, with the same name and lock policy as Clear.
@@ -133,7 +138,8 @@ actor ExportStore {
             guard Self.expires(folder.lastPathComponent) != nil else { return false }
             switch FolderLock.acquire(folder) {
             case .locked(let descriptor): close(descriptor); return true
-            case .failed: return true // Clear stays available to retry what it could not remove.
+            // Clear stays available to retry what it could not remove or another Pilcrow is using.
+            case .busy, .failed: return true
             case .skipped: return false
             }
         }
@@ -153,9 +159,7 @@ actor ExportStore {
     private func isExpired(_ folder: URL, now: Date) -> Bool {
         var info = stat()
         guard lstat(folder.path, &info) == 0 else { return errno == ENOENT }
-        let created = Date(timeIntervalSince1970: Double(info.st_birthtimespec.tv_sec)
-            + Double(info.st_birthtimespec.tv_nsec) / 1_000_000_000)
-        return now.timeIntervalSince(created) > DeliveryText.retention
+        return now.timeIntervalSince(FolderLock.created(info)) > DeliveryText.retention
     }
 
     private func lockOwnedDirectory(_ folder: URL) -> Int32? {
