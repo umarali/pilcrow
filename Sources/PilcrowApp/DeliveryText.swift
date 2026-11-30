@@ -108,11 +108,14 @@ struct ApprovalExport: Sendable {
     let hudAnchor: CGRect
     /// Uptime when Finish was pressed, before voice drain or capture wait.
     let finishStartedAt: TimeInterval
+    /// When Finish produced this capture. A later publication or send keeps it, so a retry
+    /// never gives MCP or the outbox a fresh 24 hours.
+    let finishedAt: Date
 
     func relocated(to folder: URL) -> ApprovalExport {
         ApprovalExport(id: id, folder: folder, text: text, attachments: attachments,
             imageData: imageData, marks: marks, spokenSummary: spokenSummary,
-            hudAnchor: hudAnchor, finishStartedAt: finishStartedAt)
+            hudAnchor: hudAnchor, finishStartedAt: finishStartedAt, finishedAt: finishedAt)
     }
 
     func imageURLs(in folder: URL) -> [URL] {
@@ -144,6 +147,12 @@ enum SendTerminal {
     static let runners: [String: [Int]] = [terminal: [], "com.googlecode.iterm2": [],
                                            "com.mitchellh.ghostty": [1, 3, 0],
                                            "dev.warp.Warp-Stable": [], "dev.warp.Warp-Preview": []]
+
+    /// The lookup reads the handler's Info.plist, which can stall on a slow volume, so it runs
+    /// off the caller's actor. The caller opens the script once this returns.
+    static func resolve(for script: URL, in apps: some AppLookup & Sendable) async -> URL? {
+        await Task.detached { application(for: script, in: apps) }.value
+    }
 
     static func application(for script: URL, in apps: AppLookup) -> URL? {
         if let handler = apps.urlForApplication(toOpen: script),

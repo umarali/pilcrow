@@ -305,7 +305,7 @@ final class CaptureContextTests: XCTestCase {
         let attachments = Export.attachments(session: session, message: message, names: result.attachments, visibleText: text)
         let approval = ApprovalExport(id: id, folder: folder, text: message.text, attachments: attachments,
             imageData: result.attachments.compactMap { result.imageData[$0] }, marks: [], spokenSummary: "",
-            hudAnchor: .zero, finishStartedAt: 0)
+            hudAnchor: .zero, finishStartedAt: 0, finishedAt: Date())
         _ = try await store.create(approval, imageData: approval.imageData, destination: .clipboard, project: nil)
         let manifest = try OutboxManifest.decoder().decode(OutboxManifest.self, from: Data(contentsOf: folder.appendingPathComponent("manifest.json")))
         XCTAssertEqual(manifest.attachments.first?.context, session.frames[0].context)

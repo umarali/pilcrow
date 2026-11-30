@@ -35,7 +35,7 @@ public struct OutboxManifest: Sendable, Codable, Equatable {
 
     public var version: Int
     public var id: UUID
-    /// When the user approved the message.
+    /// When the user finished the capture. A later publication or send keeps this date.
     public var createdAt: Date
     public var destination: Destination
     /// The message text exactly as approved, without image paths: Core's `OutgoingMessage.text`,

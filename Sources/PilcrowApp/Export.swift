@@ -13,6 +13,8 @@ actor ExportStore {
     private var folders: [URL: Int32] = [:]
     private var retained = Set<URL>()
     private var staged: [URL: URL] = [:]
+    /// Copies Review shows, kept past 24 hours until Review closes.
+    private var held: [URL: Int] = [:]
 
     init(temporary: URL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)) {
         self.temporary = temporary
@@ -42,6 +44,19 @@ actor ExportStore {
     func retain(_ folder: URL) { retained.insert(folder) }
 
     func holds(_ folder: URL) -> Bool { folders[folder] != nil }
+
+    /// Protect a copy before Review shows it, until `release`. False when it is already gone.
+    func hold(_ folder: URL) -> Bool {
+        var info = stat()
+        guard folders[folder] != nil, staged[folder] == nil, lstat(folder.path, &info) == 0 else { return false }
+        held[folder, default: 0] += 1
+        return true
+    }
+
+    func release(_ folder: URL) {
+        guard let count = held[folder] else { return }
+        held[folder] = count > 1 ? count - 1 : nil
+    }
 
     func beginDiscard(_ folder: URL) throws {
         guard folders[folder] != nil else { throw DeliveryFailure("Couldn’t discard capture") }
@@ -78,12 +93,14 @@ actor ExportStore {
     }
 
     /// Recovery copies expire after 24 hours, like outbox captures: launch and the hourly pass
-    /// remove expired ones and Clear removes them all. The copy Review holds stays, and so does
-    /// any folder another running Pilcrow has locked. Returns false when a removal failed.
+    /// remove expired ones and Clear removes them all. The copy Review holds stays until Clear,
+    /// which runs after Review closes, and so does any folder another running Pilcrow has locked.
+    /// Returns false when a removal failed, including an eligible folder that could not be opened.
     @discardableResult
-    func removeStale(now: Date = Date(), clearAll: Bool = false, keeping held: URL? = nil) -> Bool {
+    func removeStale(now: Date = Date(), clearAll: Bool = false) -> Bool {
         var removedAll = true
-        for folder in Array(folders.keys) where folder != held && (clearAll || isExpired(staged[folder] ?? folder, now: now)) {
+        if clearAll { held.removeAll() }
+        for folder in Array(folders.keys) where held[folder] == nil && (clearAll || isExpired(staged[folder] ?? folder, now: now)) {
             discard(folder)
             if folders[folder] != nil { removedAll = false }
         }
@@ -94,10 +111,16 @@ actor ExportStore {
         for folder in candidates {
             // Our own folders are locked, so only other runs' folders get this far.
             guard let expires = Self.expires(folder.lastPathComponent),
-                  !expires || clearAll || isExpired(folder, now: now),
-                  let descriptor = lockOwnedDirectory(folder) else { continue }
-            if !remove(folder, lockedBy: descriptor) { removedAll = false }
-            close(descriptor)
+                  !expires || clearAll || isExpired(folder, now: now) else { continue }
+            switch FolderLock.acquire(folder) {
+            case .locked(let descriptor):
+                if !remove(folder, lockedBy: descriptor) { removedAll = false }
+                close(descriptor)
+            case .skipped: continue
+            case .failed:
+                log.error("Could not open a temporary export to remove it")
+                removedAll = false
+            }
         }
         return removedAll
     }
@@ -107,9 +130,12 @@ actor ExportStore {
         if !folders.isEmpty { return true }
         guard let candidates = try? files.contentsOfDirectory(at: temporary, includingPropertiesForKeys: nil) else { return false }
         return candidates.contains { folder in
-            guard Self.expires(folder.lastPathComponent) != nil, let descriptor = lockOwnedDirectory(folder) else { return false }
-            close(descriptor)
-            return true
+            guard Self.expires(folder.lastPathComponent) != nil else { return false }
+            switch FolderLock.acquire(folder) {
+            case .locked(let descriptor): close(descriptor); return true
+            case .failed: return true // Clear stays available to retry what it could not remove.
+            case .skipped: return false
+            }
         }
     }
 

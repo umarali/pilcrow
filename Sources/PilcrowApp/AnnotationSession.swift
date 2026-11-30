@@ -461,7 +461,7 @@ final class AnnotationSession {
                 completed(ApprovalExport(id: id, folder: outbox.folder(for: id),
                     text: DeliveryText.approved(coreText: message.text, failedImages: message.attachments),
                     attachments: [], imageData: [], marks: [], spokenSummary: spoken,
-                    hudAnchor: hudAnchor, finishStartedAt: finishStartedAt), "Couldn’t save capture")
+                    hudAnchor: hudAnchor, finishStartedAt: finishStartedAt, finishedAt: Date()), "Couldn’t save capture")
                 return
             }
         }
@@ -492,6 +492,7 @@ final class AnnotationSession {
         }
         completed(ApprovalExport(id: id, folder: folder, text: text, attachments: attachments,
             imageData: result.attachments.compactMap { result.imageData[$0] }, marks: marks,
-            spokenSummary: list.transcript, hudAnchor: hudAnchor, finishStartedAt: finishStartedAt), summary + notes)
+            spokenSummary: list.transcript, hudAnchor: hudAnchor, finishStartedAt: finishStartedAt,
+            finishedAt: Date()), summary + notes)
     }
 }

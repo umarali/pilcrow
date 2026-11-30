@@ -3,6 +3,7 @@ import Foundation
 import CoreGraphics
 import PilcrowCore
 @testable import PilcrowApp
+@testable import PilcrowMCP
 
 /// Disposable folders only: an injected outbox root and temporary directory, never the real ones.
 final class StorageTests: XCTestCase {
@@ -32,7 +33,7 @@ final class StorageTests: XCTestCase {
 
     private func approval(_ id: UUID, folder: URL) -> ApprovalExport {
         ApprovalExport(id: id, folder: folder, text: "Synthetic text", attachments: [], imageData: [], marks: [],
-                       spokenSummary: "", hudAnchor: .zero, finishStartedAt: 0)
+                       spokenSummary: "", hudAnchor: .zero, finishStartedAt: 0, finishedAt: Date())
     }
 
     // MARK: #5 · retention while Pilcrow runs
@@ -64,12 +65,15 @@ final class StorageTests: XCTestCase {
             await store.releaseExport(id)
             if id != recent { try backdate(item, hours: 25) }
         }
-        var pruned = await store.pruneBeforeSend(keeping: held)
+        let holding = await store.hold(held)
+        XCTAssertTrue(holding)
+        var pruned = await store.pruneBeforeSend()
         XCTAssertTrue(pruned)
         XCTAssertTrue(exists(store.folder(for: held)), "Review still shows this capture")
         XCTAssertFalse(exists(store.folder(for: other)))
         XCTAssertTrue(exists(store.folder(for: recent)))
         // Once Review closes, the next pass removes it.
+        await store.release(held)
         pruned = await store.pruneBeforeSend()
         XCTAssertTrue(pruned)
         XCTAssertFalse(exists(store.folder(for: held)))
@@ -102,6 +106,166 @@ final class StorageTests: XCTestCase {
         stored = await recovered.isStored()
         XCTAssertFalse(stored)
         XCTAssertFalse(exists(copy))
+    }
+
+    // MARK: Review · protection comes from the store
+
+    /// Review takes its hold through the store before it shows. A hold taken first keeps the
+    /// capture from this store's retention and from another Pilcrow sharing the outbox.
+    @MainActor
+    func testReviewHoldKeepsTheCaptureFromBothStores() async throws {
+        let root = scratch.appendingPathComponent("Pilcrow/Outbox")
+        let store = OutboxStore(root: root), other = OutboxStore(root: root)
+        let exports = ExportStore(temporary: scratch)
+        let id = UUID()
+        let item = try await store.prepare(id)
+        await store.releaseExport(id)
+        try backdate(item, hours: 25)
+        let capture = FinishedCapture(approval: approval(id, folder: item), outbox: store, exports: exports,
+                                      shellPath: "/bin/zsh", published: true)
+        var held = await capture.hold()
+        XCTAssertTrue(held)
+        _ = await store.pruneBeforeSend()
+        _ = await other.pruneBeforeSend()
+        XCTAssertTrue(exists(item), "Neither store removes a capture Review shows")
+        // A second Review open and one close still leave it held.
+        held = await capture.hold()
+        XCTAssertTrue(held)
+        await capture.release()
+        _ = await other.pruneBeforeSend()
+        XCTAssertTrue(exists(item))
+
+        // Review can still route and discard the capture it holds.
+        _ = try await store.create(approval(id, folder: item), imageData: [], destination: .clipboard,
+                                   project: nil, shellPath: "/bin/zsh")
+        _ = try await store.route(approval(id, folder: item), destination: .clipboard, project: nil, shellPath: "/bin/zsh")
+        try await capture.discard()
+        try await capture.finishDiscard()
+        XCTAssertFalse(exists(item))
+        await capture.release()
+        let has = await store.hasClearableCaptures()
+        XCTAssertFalse(has)
+    }
+
+    /// Retention that ran first leaves nothing to show: Review reports the capture unavailable.
+    @MainActor
+    func testReviewOfACaptureRetentionRemovedIsUnavailable() async throws {
+        let root = scratch.appendingPathComponent("Pilcrow/Outbox")
+        let store = OutboxStore(root: root), other = OutboxStore(root: root)
+        let exports = ExportStore(temporary: scratch)
+        for pruner in [store, other] {
+            let id = UUID()
+            let item = try await store.prepare(id)
+            await store.releaseExport(id)
+            try backdate(item, hours: 25)
+            _ = await pruner.pruneBeforeSend()
+            let capture = FinishedCapture(approval: approval(id, folder: item), outbox: store, exports: exports,
+                                          shellPath: "/bin/zsh", published: true)
+            let held = await capture.hold()
+            XCTAssertFalse(held, "Review must not open on deleted files")
+        }
+
+        // The same for a recovery copy, in both orders.
+        let copy = try await exports.prepare()
+        await exports.retain(copy)
+        try backdate(copy, hours: 25)
+        let recovered = FinishedCapture(approval: approval(UUID(), folder: copy), outbox: store, exports: exports,
+                                        shellPath: "/bin/zsh", published: false)
+        var held = await recovered.hold()
+        XCTAssertTrue(held)
+        await exports.removeStale()
+        XCTAssertTrue(exists(copy), "Review still shows this copy")
+        await recovered.release()
+        await exports.removeStale()
+        XCTAssertFalse(exists(copy))
+        held = await recovered.hold()
+        XCTAssertFalse(held)
+
+        // A words-only capture that never had a folder has nothing to lose.
+        let wordsOnly = UUID()
+        let text = FinishedCapture(approval: approval(wordsOnly, folder: store.folder(for: wordsOnly)), outbox: store,
+                                   exports: exports, shellPath: "/bin/zsh", published: false)
+        held = await text.hold()
+        XCTAssertTrue(held)
+        await text.release()
+    }
+
+    /// Clear runs after Review closes and removes a capture even if Review's release has not run yet.
+    @MainActor
+    func testClearRemovesACaptureReviewJustHeld() async throws {
+        let store = OutboxStore(root: scratch.appendingPathComponent("Pilcrow/Outbox"))
+        let exports = ExportStore(temporary: scratch)
+        let id = UUID()
+        let item = try await store.prepare(id)
+        await store.releaseExport(id)
+        let copy = try await exports.prepare()
+        await exports.retain(copy)
+        let published = FinishedCapture(approval: approval(id, folder: item), outbox: store, exports: exports,
+                                        shellPath: "/bin/zsh", published: true)
+        let recovered = FinishedCapture(approval: approval(UUID(), folder: copy), outbox: store, exports: exports,
+                                        shellPath: "/bin/zsh", published: false)
+        var held = await published.hold()
+        XCTAssertTrue(held)
+        held = await recovered.hold()
+        XCTAssertTrue(held)
+        var has = await store.hasClearableCaptures()
+        XCTAssertTrue(has, "Settings offers Clear for the capture Review shows")
+        try await store.prune(clearAll: true)
+        let removed = await exports.removeStale(clearAll: true)
+        XCTAssertTrue(removed)
+        XCTAssertFalse(exists(item))
+        XCTAssertFalse(exists(copy))
+        await published.release()
+        await recovered.release()
+        has = await store.hasClearableCaptures()
+        XCTAssertFalse(has)
+    }
+
+    // MARK: Review · a late retry keeps the Finish date
+
+    /// Review kept a failed capture open for 25 hours, then the outbox came back and the capture
+    /// was sent to a terminal agent. The retry must not give MCP clients another 24 hours.
+    @MainActor
+    func testLateRecoveryRetryStaysExpiredForMCP() async throws {
+        let root = scratch.appendingPathComponent("Pilcrow/Outbox")
+        let store = OutboxStore(root: root)
+        let exports = ExportStore(temporary: scratch)
+        let recovery = try await exports.prepare()
+        await exports.retain(recovery)
+        try Data("synthetic".utf8).write(to: recovery.appendingPathComponent("frame-1.png"))
+        try backdate(recovery, hours: 25)
+        let finishedAt = Date().addingTimeInterval(-25 * 60 * 60)
+        let id = UUID()
+        let late = ApprovalExport(id: id, folder: recovery, text: "Synthetic text",
+            attachments: [.init(name: "frame-1.png", kind: .frame)], imageData: [Data("synthetic".utf8)], marks: [],
+            spokenSummary: "", hudAnchor: .zero, finishStartedAt: 0, finishedAt: finishedAt)
+        let capture = FinishedCapture(approval: late, outbox: store, exports: exports, shellPath: "/bin/zsh", published: false)
+        let held = await capture.hold()
+        XCTAssertTrue(held, "Review is showing the recovery copy")
+        let project = try folder("project")
+        _ = try await store.create(late, imageData: late.imageData, destination: .clipboard, project: nil, shellPath: "/bin/zsh")
+        let item = try await store.route(late, destination: .claudeCode, project: project, shellPath: "/bin/zsh")
+
+        let manifest = try OutboxManifest.decoder().decode(OutboxManifest.self,
+            from: Data(contentsOf: item.appendingPathComponent("manifest.json")))
+        XCTAssertEqual(manifest.createdAt.timeIntervalSince1970, finishedAt.timeIntervalSince1970, accuracy: 2,
+                       "The manifest keeps the Finish date")
+        let server = PilcrowMCP.Server(root: root)
+        let listed = try XCTUnwrap(server.handle(JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 1,
+            "method": "tools/call", "params": ["name": "pilcrow_get", "arguments": ["id": id.uuidString]]])))
+        let result = try XCTUnwrap((JSONSerialization.jsonObject(with: listed) as? [String: Any])?["result"] as? [String: Any])
+        XCTAssertEqual(result["isError"] as? Bool, true, "MCP must not serve a capture finished 25 hours ago")
+        let images = (result["content"] as? [[String: Any]] ?? []).filter { $0["type"] as? String == "image" }
+        XCTAssertTrue(images.isEmpty)
+
+        // While Review is open, neither this nor another Pilcrow removes the new item.
+        _ = await OutboxStore(root: root).pruneBeforeSend()
+        XCTAssertTrue(exists(item))
+        // Disk expiry also counts from Finish, so once Review closes the next pass removes it.
+        await capture.release()
+        let pruned = await store.pruneBeforeSend()
+        XCTAssertTrue(pruned)
+        XCTAssertFalse(exists(item), "The retried item expires 24 hours after Finish, not after the retry")
     }
 
     // MARK: #8 · message.md
@@ -137,7 +301,7 @@ final class StorageTests: XCTestCase {
             text: DeliveryText.approved(coreText: message.text, failedImages: missing),
             attachments: Export.attachments(session: session, message: message, names: result.attachments, visibleText: [:]),
             imageData: result.attachments.compactMap { result.imageData[$0] }, marks: [], spokenSummary: "",
-            hudAnchor: .zero, finishStartedAt: 0)
+            hudAnchor: .zero, finishStartedAt: 0, finishedAt: Date())
         _ = try await store.create(approval, imageData: approval.imageData, destination: .clipboard, project: nil,
                                    shellPath: "/bin/zsh")
         let delivered = FinishedCapture(approval: approval, outbox: store, exports: ExportStore(temporary: scratch),
@@ -194,7 +358,9 @@ final class StorageTests: XCTestCase {
         try backdate(held, hours: 25)
         try backdate(earlier, hours: 25)
 
-        var removed = await exports.removeStale(keeping: held)
+        let holding = await exports.hold(held)
+        XCTAssertTrue(holding)
+        var removed = await exports.removeStale()
         XCTAssertTrue(removed)
         XCTAssertTrue(exists(held), "Review still shows this copy")
         XCTAssertFalse(exists(earlier), "Nothing points to an expired earlier copy")
@@ -236,6 +402,63 @@ final class StorageTests: XCTestCase {
         await exports.removeStale(clearAll: true)
         let has = await exports.hasRecoveryCopies()
         XCTAssertFalse(has)
+    }
+
+    /// A correctly named copy from an earlier run that can't be opened still holds private data.
+    /// Clear must say it failed and stay available; only unsafe names, symlinks and another
+    /// running Pilcrow's lock are deliberate skips.
+    func testClearReportsARecoveryCopyItCannotOpen() async throws {
+        let unreadable = try folder("pilcrow-recovery-" + UUID().uuidString)
+        try Data("synthetic message".utf8).write(to: unreadable.appendingPathComponent("message-for-agent.md"))
+        let clearable = try folder("pilcrow-recovery-" + UUID().uuidString)
+        XCTAssertEqual(chmod(unreadable.path, 0), 0)
+        defer { chmod(unreadable.path, 0o700) }
+
+        let exports = ExportStore(temporary: scratch)
+        let removed = await exports.removeStale(clearAll: true)
+        XCTAssertFalse(removed, "Clear must not report success while a copy remains")
+        XCTAssertFalse(exists(clearable))
+        XCTAssertTrue(exists(unreadable))
+        let has = await exports.hasRecoveryCopies()
+        XCTAssertTrue(has, "Clear stays available for a retry")
+
+        XCTAssertEqual(chmod(unreadable.path, 0o700), 0)
+        let retried = await exports.removeStale(clearAll: true)
+        XCTAssertTrue(retried)
+        XCTAssertFalse(exists(unreadable))
+    }
+
+    func testClearReportsAnOutboxCaptureItCannotOpen() async throws {
+        let root = scratch.appendingPathComponent("Pilcrow/Outbox")
+        let store = OutboxStore(root: root)
+        let unreadable = UUID(), clearable = UUID()
+        for id in [unreadable, clearable] {
+            _ = try await store.prepare(id)
+            await store.releaseExport(id)
+        }
+        let locked = store.folder(for: unreadable)
+        try Data("synthetic message".utf8).write(to: locked.appendingPathComponent("message-for-agent.md"))
+        XCTAssertEqual(chmod(locked.path, 0), 0)
+        defer { chmod(locked.path, 0o700) }
+
+        do {
+            try await store.prune(clearAll: true)
+            XCTFail("Clear must not report success while a capture remains")
+        } catch {}
+        XCTAssertFalse(exists(store.folder(for: clearable)))
+        XCTAssertTrue(exists(locked))
+        let has = await store.hasClearableCaptures()
+        XCTAssertTrue(has, "Clear stays available for a retry")
+
+        // Another running Pilcrow's lock is a deliberate skip, not a failure.
+        XCTAssertEqual(chmod(locked.path, 0o700), 0)
+        let descriptor = open(locked.path, O_RDONLY | O_DIRECTORY)
+        XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
+        try await store.prune(clearAll: true)
+        XCTAssertTrue(exists(locked))
+        close(descriptor)
+        try await store.prune(clearAll: true)
+        XCTAssertFalse(exists(locked))
     }
 
     /// A recovery copy exists because the outbox save failed, so Settings offers Clear
