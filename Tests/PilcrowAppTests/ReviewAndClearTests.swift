@@ -1,0 +1,378 @@
+import AppKit
+import XCTest
+import Foundation
+import PilcrowCore
+@testable import PilcrowApp
+
+/// Review's hold, Clear's report and Send's handoff, through the delegate and capture that use
+/// them. Disposable folders only, Review's window is never shown and nothing is launched.
+final class ReviewAndClearTests: XCTestCase {
+    private var scratch: URL!
+    private var root: URL { scratch.appendingPathComponent("Pilcrow/Outbox") }
+
+    override func setUpWithError() throws {
+        scratch = FileManager.default.temporaryDirectory.appendingPathComponent("pilcrow-review-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: scratch)
+    }
+
+    private func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+
+    private func backdate(_ url: URL, hours: Double) throws {
+        try FileManager.default.setAttributes([.creationDate: Date().addingTimeInterval(-hours * 60 * 60)],
+                                              ofItemAtPath: url.path)
+    }
+
+    private func approval(_ id: UUID, folder: URL, finishedAt: Date = Date(),
+                          attachments: [OutboxManifest.Attachment] = [], imageData: [Data] = []) -> ApprovalExport {
+        ApprovalExport(id: id, folder: folder, text: "Synthetic text", attachments: attachments, imageData: imageData,
+                       marks: [], spokenSummary: "", hudAnchor: .zero, finishStartedAt: 0, finishedAt: finishedAt)
+    }
+
+    /// A published outbox capture, as Finish leaves it.
+    @MainActor
+    private func published(in store: OutboxStore, exports: ExportStore,
+                           apps: any AppLookup & Sendable = WorkspaceApps(),
+                           handoff: @escaping @MainActor (URL, URL) async throws -> Void = { _, _ in }) async throws -> FinishedCapture {
+        let id = UUID()
+        let item = try await store.prepare(id)
+        let capture = approval(id, folder: item)
+        _ = try await store.create(capture, imageData: [], destination: .clipboard, project: nil, shellPath: "/bin/zsh")
+        return FinishedCapture(approval: capture, outbox: store, exports: exports, shellPath: "/bin/zsh",
+                               published: true, apps: apps, handoff: handoff)
+    }
+
+    /// What another running Pilcrow would see when it tries to lock the folder.
+    private func lockState(_ url: URL) -> String {
+        switch FolderLock.acquire(url) {
+        case .locked(let descriptor): close(descriptor); return "free"
+        case .busy: return "busy"
+        case .skipped: return "gone"
+        case .failed: return "failed"
+        }
+    }
+
+    @MainActor
+    private func delegate(outbox: OutboxStore, exports: ExportStore) -> (AppDelegate, NSMenuItem, Previews) {
+        _ = NSApplication.shared
+        let previews = Previews()
+        let delegate = AppDelegate(outbox: outbox, exports: exports, makeReview: { capture, events in
+            let review = FakeReview(capture: capture, events: events)
+            previews.shown.append(review)
+            return review
+        })
+        let menu = delegate.makeStatusMenu()
+        let result = menu.items.first { $0.title.isEmpty && !$0.isSeparatorItem }!
+        return (delegate, result, previews)
+    }
+
+    @MainActor
+    final class Previews { var shown: [FakeReview] = [] }
+
+    /// Review without a window: records whether the delegate showed it.
+    @MainActor
+    final class FakeReview: ReviewPresenting {
+        let capture: FinishedCapture
+        let events: ReviewEvents
+        var isSending = false
+        private(set) var shown = 0
+        init(capture: FinishedCapture, events: ReviewEvents) {
+            self.capture = capture
+            self.events = events
+        }
+        func show() { shown += 1 }
+        func bringForward() {}
+        func cancel() { events.finished() }
+    }
+
+    // MARK: Clear reports what another Pilcrow keeps
+
+    /// Another Pilcrow shows a capture in Review. Clear removes everything else, says one
+    /// capture is still there, stays available, and clears it once that Review closes.
+    @MainActor
+    func testClearReportsACaptureAnotherPilcrowHasOpenInReview() async throws {
+        let other = OutboxStore(root: root), store = OutboxStore(root: root)
+        let exports = ExportStore(temporary: scratch)
+        let held = UUID(), clearable = UUID()
+        for id in [held, clearable] {
+            _ = try await other.prepare(id)
+            await other.releaseExport(id)
+        }
+        let holding = await other.hold(held)
+        XCTAssertEqual(holding, .held)
+
+        let (delegate, result, _) = delegate(outbox: store, exports: exports)
+        await delegate.clearSentCaptures()?.value
+        XCTAssertFalse(exists(store.folder(for: clearable)))
+        XCTAssertTrue(exists(store.folder(for: held)), "Another Pilcrow's Review keeps its capture")
+        XCTAssertEqual(result.title, "Couldn’t clear 1 capture another Pilcrow is using")
+        var offered = await store.hasClearableCaptures()
+        XCTAssertTrue(offered, "Clear stays available for a retry")
+
+        await other.release(held)
+        await delegate.clearSentCaptures()?.value
+        XCTAssertFalse(exists(store.folder(for: held)))
+        XCTAssertEqual(result.title, "Cleared recent captures")
+        offered = await store.hasClearableCaptures()
+        XCTAssertFalse(offered)
+    }
+
+    func testClearReportNamesWhatRemains() {
+        XCTAssertEqual(Leftovers().report, "Cleared recent captures")
+        XCTAssertEqual(Leftovers(busy: 2).report, "Couldn’t clear 2 captures another Pilcrow is using")
+        XCTAssertEqual(Leftovers(failed: true).adding(Leftovers(busy: 1)).report, "Couldn’t clear some recent captures")
+        XCTAssertEqual(Leftovers(busy: 1).adding(Leftovers(busy: 2)), Leftovers(busy: 3))
+    }
+
+    // MARK: Review of a recovery copy while the outbox is unavailable
+
+    /// The documented setup: a regular file named Outbox. Review opens on the recovery copy.
+    /// Restoring the outbox and sending publishes the capture, and Review's hold covers the
+    /// new outbox folder until Review closes.
+    @MainActor
+    func testReviewOpensARecoveryCopyBeforeTheOutboxIsRestored() async throws {
+        try FileManager.default.createDirectory(at: root.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: root)
+        let store = OutboxStore(root: root), other = OutboxStore(root: root)
+        let exports = ExportStore(temporary: scratch)
+        let copy = try await exports.prepare()
+        await exports.retain(copy)
+        let bytes = Data("synthetic".utf8)
+        try bytes.write(to: copy.appendingPathComponent("frame-1.png"))
+        let id = UUID()
+        let capture = FinishedCapture(approval: approval(id, folder: copy, attachments: [.init(name: "frame-1.png", kind: .frame)],
+                                                         imageData: [bytes]),
+                                      outbox: store, exports: exports, shellPath: "/bin/zsh", published: false)
+        let (delegate, result, previews) = delegate(outbox: store, exports: exports)
+        delegate.finishedCapture = capture
+        await delegate.review(capture)?.value
+        XCTAssertEqual(previews.shown.map(\.shown), [1], "The recovery copy is intact; Review opens")
+        XCTAssertTrue(delegate.finishedCapture === capture, "Copy, Finder and retry stay reachable")
+        XCTAssertNotEqual(result.title, "Capture no longer available")
+
+        // The outbox comes back while Review is open; a send publishes the capture.
+        try FileManager.default.removeItem(at: root)
+        _ = try await capture.send(to: .clipboard, project: nil)
+        let item = store.folder(for: id)
+        XCTAssertTrue(exists(item.appendingPathComponent("manifest.json")))
+        XCTAssertEqual(lockState(item), "busy", "Review's hold now covers the published folder")
+        let left = await other.prune(clearAll: true)
+        XCTAssertEqual(left, Leftovers(busy: 1))
+        XCTAssertTrue(exists(item))
+        await capture.release()
+        XCTAssertEqual(lockState(item), "free")
+    }
+
+    // MARK: Review never holds a folder removed while it was locking
+
+    /// Another Pilcrow removes the folder after Review opened it and before Review locked it.
+    /// The lock would protect a deleted directory, so Review reports the capture gone. A folder
+    /// replaced under the same name counts as gone too.
+    @MainActor
+    func testReviewHoldRejectsAFolderRemovedBetweenOpenAndLock() async throws {
+        for replace in [false, true] {
+            let race = Race { url in
+                try? FileManager.default.removeItem(at: url)
+                if replace { try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: false) }
+            }
+            let store = OutboxStore(root: root, holdOpened: { race.run($0) })
+            let capture = try await published(in: store, exports: ExportStore(temporary: scratch))
+            race.armed = true
+            let held = await capture.hold()
+            XCTAssertEqual(held, .gone, replace ? "A replacement is not the capture Review shows" : "Review must not open on deleted files")
+        }
+    }
+
+    /// A folder another Pilcrow has locked for a moment, such as its Settings checking Clear,
+    /// is busy, not gone: Review keeps the capture and opens on the next try.
+    @MainActor
+    func testBusyReviewKeepsTheCaptureForAnotherTry() async throws {
+        let store = OutboxStore(root: root)
+        let exports = ExportStore(temporary: scratch)
+        let capture = try await published(in: store, exports: exports)
+        let (delegate, result, previews) = delegate(outbox: store, exports: exports)
+        delegate.finishedCapture = capture
+        let descriptor = open(capture.approval.folder.path, O_RDONLY | O_DIRECTORY)
+        XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
+        await delegate.review(capture)?.value
+        XCTAssertTrue(previews.shown.isEmpty)
+        XCTAssertEqual(result.title, "Capture busy. Try again.")
+        XCTAssertTrue(delegate.finishedCapture === capture)
+        close(descriptor)
+        await delegate.review(capture)?.value
+        XCTAssertEqual(previews.shown.count, 1)
+    }
+
+    // MARK: A first Review checks age
+
+    /// More than 24 hours after Finish, before the hourly pass, a first Review stays closed,
+    /// whether the folder's date or the Finish time says so. A Review opened earlier keeps it.
+    @MainActor
+    func testFirstReviewOfAnExpiredCaptureStaysClosed() async throws {
+        let store = OutboxStore(root: root)
+        let exports = ExportStore(temporary: scratch)
+        let backdated = try await published(in: store, exports: exports)
+        try backdate(backdated.approval.folder, hours: 25)
+        let (delegate, result, previews) = delegate(outbox: store, exports: exports)
+        delegate.finishedCapture = backdated
+        await delegate.review(backdated)?.value
+        XCTAssertTrue(previews.shown.isEmpty, "A first Review must not protect an expired capture")
+        XCTAssertEqual(result.title, "Capture no longer available")
+        XCTAssertNil(delegate.finishedCapture)
+        XCTAssertEqual(lockState(backdated.approval.folder), "free")
+        _ = await store.pruneBeforeSend()
+        XCTAssertFalse(exists(backdated.approval.folder), "The next pass removes it")
+
+        let dayOld = Date().addingTimeInterval(-25 * 60 * 60)
+        let wordsOnly = UUID()
+        let words = FinishedCapture(approval: approval(wordsOnly, folder: store.folder(for: wordsOnly), finishedAt: dayOld),
+                                    outbox: store, exports: exports, shellPath: "/bin/zsh", published: false)
+        var held = await words.hold()
+        XCTAssertEqual(held, .gone)
+
+        let copy = try await exports.prepare()
+        await exports.retain(copy)
+        try backdate(copy, hours: 25)
+        let recovered = FinishedCapture(approval: approval(UUID(), folder: copy), outbox: store, exports: exports,
+                                        shellPath: "/bin/zsh", published: false)
+        held = await recovered.hold()
+        XCTAssertEqual(held, .gone)
+
+        // Opened at 23 hours and still open at 25: a second hold keeps it.
+        let early = FinishedCapture(approval: approval(UUID(), folder: copy, finishedAt: dayOld), outbox: store,
+                                    exports: exports, shellPath: "/bin/zsh", published: false)
+        held = await early.hold(now: dayOld.addingTimeInterval(23 * 60 * 60))
+        XCTAssertEqual(held, .held)
+        held = await early.hold()
+        XCTAssertEqual(held, .held)
+    }
+
+    // MARK: Review and Start don't overlap
+
+    /// The receipt can be clicked while Start waits for its permission check. Review stays
+    /// closed and takes no hold, so the session can't open with Review on screen.
+    @MainActor
+    func testReviewStaysClosedWhileStartChecksPermissions() async throws {
+        let store = OutboxStore(root: root)
+        let exports = ExportStore(temporary: scratch)
+        let capture = try await published(in: store, exports: exports)
+        let (delegate, _, previews) = delegate(outbox: store, exports: exports)
+        delegate.finishedCapture = capture
+        delegate.checkingStart = true
+        XCTAssertNil(delegate.review(capture))
+        XCTAssertTrue(previews.shown.isEmpty)
+        XCTAssertEqual(lockState(capture.approval.folder), "free")
+
+        delegate.checkingStart = false
+        let older = try await published(in: store, exports: exports)
+        XCTAssertNil(delegate.review(older), "Only the last capture opens")
+        await delegate.review(capture)?.value
+        XCTAssertEqual(previews.shown.map(\.shown), [1])
+        XCTAssertEqual(lockState(capture.approval.folder), "busy", "Review holds its capture through the store")
+        XCTAssertNil(delegate.review(capture), "Review is already open")
+
+        // Closing Review lets go of the hold.
+        previews.shown[0].cancel()
+        let deadline = Date().addingTimeInterval(5)
+        while lockState(capture.approval.folder) != "free", Date() < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(lockState(capture.approval.folder), "free")
+    }
+
+    /// While the stores take the hold, Start begins or the hourly pass lets the capture go.
+    /// Review then lets go of the hold and stays closed.
+    @MainActor
+    func testReviewSupersededDuringItsHoldLetsGo() async throws {
+        for supersede in ["start", "forget"] {
+            let gate = Gate()
+            let store = OutboxStore(root: root, holdOpened: { _ in gate.pause() })
+            let exports = ExportStore(temporary: scratch)
+            let capture = try await published(in: store, exports: exports)
+            let (delegate, _, previews) = delegate(outbox: store, exports: exports)
+            delegate.finishedCapture = capture
+            gate.armed = true
+            let opening = try XCTUnwrap(delegate.review(capture))
+            await Task.detached { gate.waitUntilPaused() }.value
+            if supersede == "start" { delegate.checkingStart = true } else { delegate.finishedCapture = nil }
+            gate.proceed.signal()
+            await opening.value
+            XCTAssertTrue(previews.shown.isEmpty, supersede)
+            XCTAssertEqual(lockState(capture.approval.folder), "free", "\(supersede): the hold is released")
+        }
+    }
+
+    // MARK: Send hands off after an off-main lookup
+
+    /// Review's send resolves the terminal off the main thread, then hands the script to it.
+    @MainActor
+    func testSendResolvesTheTerminalOffMainThenHandsOff() async throws {
+        let store = OutboxStore(root: root)
+        let ghostty = URL(fileURLWithPath: "/Applications/Ghostty.app")
+        let lookup = RecordingApps(handler: ghostty)
+        final class Handoffs { var opened: [(URL, URL)] = [] }
+        let handoffs = Handoffs()
+        let capture = try await published(in: store, exports: ExportStore(temporary: scratch), apps: lookup) { script, terminal in
+            handoffs.opened.append((script, terminal))
+        }
+        let project = scratch.appendingPathComponent("project", isDirectory: true)
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
+        _ = try await capture.send(to: .claudeCode, project: project)
+        XCTAssertEqual(lookup.reads, [false], "Info.plist is read off the main thread")
+        XCTAssertEqual(handoffs.opened.map(\.0), [capture.approval.folder.appendingPathComponent("send.command")])
+        XCTAssertEqual(handoffs.opened.map(\.1), [ghostty])
+        _ = try await capture.send(to: .claudeCode, project: project)
+        XCTAssertEqual(lookup.reads, [false, false], "Fresh on each send")
+    }
+}
+
+/// Runs `action` once on the next hold, between open and lock.
+private final class Race: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _armed = false
+    var armed: Bool {
+        get { lock.withLock { _armed } }
+        set { lock.withLock { _armed = newValue } }
+    }
+    private let action: (URL) -> Void
+    init(_ action: @escaping (URL) -> Void) { self.action = action }
+    func run(_ url: URL) {
+        guard lock.withLock({ defer { _armed = false }; return _armed }) else { return }
+        action(url)
+    }
+}
+
+/// Pauses the next hold between open and lock until the test lets it continue.
+private final class Gate: @unchecked Sendable {
+    let reached = DispatchSemaphore(value: 0)
+    let proceed = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var _armed = false
+    var armed: Bool {
+        get { lock.withLock { _armed } }
+        set { lock.withLock { _armed = newValue } }
+    }
+    /// Blocks a background thread, never the main one.
+    func waitUntilPaused() { reached.wait() }
+    func pause() {
+        guard lock.withLock({ defer { _armed = false }; return _armed }) else { return }
+        reached.signal()
+        proceed.wait()
+    }
+}
+
+/// Records which thread read the handler's Info.plist.
+private final class RecordingApps: AppLookup, @unchecked Sendable {
+    let handler: URL
+    private let lock = NSLock()
+    private var readOnMain: [Bool] = []
+    var reads: [Bool] { lock.withLock { readOnMain } }
+    init(handler: URL) { self.handler = handler }
+    func urlForApplication(toOpen url: URL) -> URL? { handler }
+    func urlForApplication(withBundleIdentifier bundleIdentifier: String) -> URL? { nil }
+    func bundle(ofApplicationAt url: URL) -> AppBundle? {
+        lock.withLock { readOnMain.append(Thread.isMainThread) }
+        return AppBundle(identifier: "com.mitchellh.ghostty", version: "1.3.0")
+    }
+}

@@ -17,9 +17,27 @@ private final class ReviewDocument: NSView {
     override var isFlipped: Bool { true }
 }
 
+/// What Review tells the delegate.
+struct ReviewEvents {
+    let statusChanged: (String) -> Void
+    let discarded: () -> Void
+    /// Review closed; the delegate releases the capture's hold.
+    let finished: () -> Void
+}
+
+/// Review as the delegate drives it, so tests can open it without a window.
+@MainActor
+protocol ReviewPresenting: AnyObject {
+    var capture: FinishedCapture { get }
+    var isSending: Bool { get }
+    func show()
+    func bringForward()
+    func cancel()
+}
+
 /// Read-only crops and spoken words; each toolbar action is a single explicit send.
 @MainActor
-final class ApprovalPreview: NSObject, NSWindowDelegate, NSToolbarDelegate {
+final class ApprovalPreview: NSObject, NSWindowDelegate, NSToolbarDelegate, ReviewPresenting {
     let capture: FinishedCapture
     private let statusChanged: (String) -> Void
     private let discarded: () -> Void

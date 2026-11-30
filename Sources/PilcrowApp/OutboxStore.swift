@@ -26,29 +26,73 @@ enum Retention {
 }
 
 /// Opening a capture folder that Clear or retention would remove. A symlink, a non-directory,
-/// another owner or another running Pilcrow's lock is a deliberate skip. Any other failure
+/// another owner or a folder already gone is a deliberate skip. A folder whose lock is taken is
+/// busy: another running Pilcrow has it open in Review, is exporting it or keeps it as its
+/// recovery copy. Retention leaves it quietly; Clear leaves it and says so. Any other failure
 /// leaves private data on disk, so the caller reports it.
 enum FolderLock {
     case locked(Int32)
+    case busy
     case skipped
     case failed
 
-    static func acquire(_ url: URL) -> FolderLock {
+    /// `opened` runs between open and lock; tests use it to remove the folder at that moment.
+    static func acquire(_ url: URL, opened: (URL) -> Void = { _ in }) -> FolderLock {
         var named = stat()
         if lstat(url.path, &named) != 0 { return errno == ENOENT ? .skipped : .failed }
         guard named.st_mode & S_IFMT == S_IFDIR, named.st_uid == geteuid() else { return .skipped }
         let descriptor = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else { return [ENOENT, ELOOP, ENOTDIR].contains(errno) ? .skipped : .failed }
+        opened(url)
         var info = stat()
         guard fstat(descriptor, &info) == 0 else { close(descriptor); return .failed }
         guard info.st_uid == geteuid() else { close(descriptor); return .skipped }
         guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
             let error = errno
             close(descriptor)
-            return error == EWOULDBLOCK ? .skipped : .failed
+            return error == EWOULDBLOCK ? .busy : .failed
+        }
+        // Another Pilcrow may have removed or replaced the folder between open and lock.
+        // A lock on a deleted directory protects nothing.
+        guard lstat(url.path, &named) == 0, named.st_dev == info.st_dev, named.st_ino == info.st_ino else {
+            close(descriptor)
+            return .skipped
         }
         return .locked(descriptor)
     }
+
+    static func created(_ info: stat) -> Date {
+        Date(timeIntervalSince1970: Double(info.st_birthtimespec.tv_sec) + Double(info.st_birthtimespec.tv_nsec) / 1_000_000_000)
+    }
+}
+
+/// What a removal pass left on disk. Retention ignores busy folders; Clear reports them, and
+/// Settings keeps Clear available so it can be tried again once the other Pilcrow lets go.
+struct Leftovers: Equatable, Sendable {
+    var failed = false
+    /// Folders another running Pilcrow is using.
+    var busy = 0
+
+    var isEmpty: Bool { !failed && busy == 0 }
+
+    func adding(_ other: Leftovers) -> Leftovers {
+        Leftovers(failed: failed || other.failed, busy: busy + other.busy)
+    }
+
+    /// The ¶ menu line after an explicit Clear.
+    var report: String {
+        if failed { return "Couldn’t clear some recent captures" }
+        if busy == 0 { return "Cleared recent captures" }
+        return "Couldn’t clear \(busy) \(busy == 1 ? "capture" : "captures") another Pilcrow is using"
+    }
+}
+
+/// Whether Review may show a capture. Busy is temporary contention, such as another Pilcrow
+/// checking the folder; the capture stays and Review can be tried again.
+enum ReviewHold: Equatable, Sendable {
+    case held
+    case gone
+    case busy
 }
 
 /// Only the App calls this store. An injectable root also allows disposable
@@ -61,10 +105,14 @@ actor OutboxStore {
     /// Captures Review shows. The item lock keeps this store's retention and any other
     /// running Pilcrow's away from the folder until Review closes.
     private var held: [UUID: (count: Int, descriptor: Int32?)] = [:]
+    /// Runs while a Review hold has opened the folder but not yet locked it. Tests only.
+    private let holdOpened: @Sendable (URL) -> Void
 
     init(root: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("Pilcrow/Outbox", isDirectory: true)) {
+        .appendingPathComponent("Pilcrow/Outbox", isDirectory: true),
+         holdOpened: @escaping @Sendable (URL) -> Void = { _ in }) {
         self.root = root
+        self.holdOpened = holdOpened
     }
 
     nonisolated func folder(for id: UUID) -> URL { root.appendingPathComponent(id.uuidString, isDirectory: true) }
@@ -88,25 +136,37 @@ actor OutboxStore {
         else { close(descriptor) }
     }
 
-    /// Protect a capture before Review shows it, until `release`. False when its folder is
-    /// already gone. Without `requireItem`, a capture with no outbox folder yet is held too,
-    /// and a send that publishes it keeps the new folder locked.
-    func hold(_ id: UUID, requireItem: Bool = true) -> Bool {
+    /// Protect a capture before Review shows it, until `release`. Gone when its folder is
+    /// already removed or, for a first hold, past 24 hours; a hold taken earlier keeps it past
+    /// that. Without `requireItem`, a capture with no reachable outbox folder, such as a recovery
+    /// copy while the outbox is missing or not a folder, is held too, and a send that publishes
+    /// it later takes the new folder's lock.
+    func hold(_ id: UUID, requireItem: Bool = true, now: Date = Date()) -> ReviewHold {
         if let hold = held[id] {
             held[id] = (hold.count + 1, hold.descriptor)
-            return true
+            return .held
         }
         let item = folder(for: id)
         var info = stat()
         if lstat(item.path, &info) != 0 {
-            guard errno == ENOENT, !requireItem else { return false }
-            held[id] = (1, nil)
-            return true
+            let error = errno
+            guard requireItem else {
+                held[id] = (1, nil)
+                return .held
+            }
+            return [ENOENT, ENOTDIR].contains(error) ? .gone : .busy
         }
-        // Unlockable means another Pilcrow is removing it, or it is not a folder we own.
-        guard let descriptor = lockDirectory(item) else { return false }
-        held[id] = (1, descriptor)
-        return true
+        guard now.timeIntervalSince(FolderLock.created(info)) <= DeliveryText.retention else { return .gone }
+        switch FolderLock.acquire(item, opened: holdOpened) {
+        case .locked(let descriptor):
+            held[id] = (1, descriptor)
+            return .held
+        case .busy, .failed: return .busy
+        case .skipped:
+            guard !requireItem else { return .gone }
+            held[id] = (1, nil)
+            return .held
+        }
     }
 
     func release(_ id: UUID) {
@@ -246,10 +306,7 @@ actor OutboxStore {
 
     /// Retention is best effort on launch, Finish, Send and the hourly pass. Explicit Clear
     /// still reports prune errors. A capture Review holds stays, even past 24 hours.
-    func pruneBeforeSend(now: Date = Date()) -> Bool {
-        do { try prune(now: now); return true }
-        catch { return false }
-    }
+    func pruneBeforeSend(now: Date = Date()) -> Bool { !prune(now: now).failed }
 
     /// Metadata only, so the app can forget a last capture that retention removed.
     func holds(_ id: UUID) -> Bool {
@@ -267,65 +324,70 @@ actor OutboxStore {
             let id = name.hasPrefix(".discarded-") ? String(name.dropFirst(".discarded-".count)) : name
             guard let uuid = UUID(uuidString: id) else { return false }
             if held[uuid] != nil { return true } // Clear closes Review first.
+            if exporting[uuid] != nil || discarded[uuid] != nil { return false } // Finishing here.
             switch FolderLock.acquire(item) {
             case .locked(let descriptor): close(descriptor); return true
-            case .failed: return true // Clear stays available to retry what it could not remove.
+            // Clear stays available to retry what it could not remove or another Pilcrow is using.
+            case .busy, .failed: return true
             case .skipped: return false
             }
         }
     }
 
     /// Held captures are locked, so retention skips them. Clear runs after Review closes and
-    /// lets go of any hold first.
-    func prune(now: Date = Date(), clearAll: Bool = false) throws {
+    /// lets go of any hold first. Clear also counts the captures another running Pilcrow is
+    /// using, which it cannot remove.
+    @discardableResult
+    func prune(now: Date = Date(), clearAll: Bool = false) -> Leftovers {
         // An absent outbox is normal on first launch. Do not create it until Finish.
         var rootInfo = stat()
-        if lstat(root.path, &rootInfo) != 0 {
-            if errno == ENOENT { return }
-            throw DeliveryFailure("Couldn’t inspect the outbox.")
-        }
-        try validateParents()
-        guard let rootDescriptor = lockDirectory(root) else { throw DeliveryFailure("Couldn’t secure the outbox.") }
+        if lstat(root.path, &rootInfo) != 0 { return Leftovers(failed: errno != ENOENT) }
+        guard (try? validateParents()) != nil, let rootDescriptor = lockDirectory(root) else { return Leftovers(failed: true) }
         defer { close(rootDescriptor) }
         if clearAll {
             for hold in held.values { if let descriptor = hold.descriptor { close(descriptor) } }
             held.removeAll()
         }
-        let candidates = try files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
-        var failed = false
+        guard let candidates = try? files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else {
+            return Leftovers(failed: true)
+        }
+        var left = Leftovers()
         for item in candidates {
             var info = stat()
             guard lstat(item.path, &info) == 0 else {
-                if errno != ENOENT { failed = true }
+                if errno != ENOENT { left.failed = true }
                 continue
             }
             let candidate = DeliveryText.RetentionCandidate(
                 name: item.lastPathComponent, isDirectory: info.st_mode & S_IFMT == S_IFDIR,
                 isSymlink: info.st_mode & S_IFMT == S_IFLNK, isOwnedByUser: info.st_uid == geteuid(),
-                createdAt: Date(timeIntervalSince1970: Double(info.st_birthtimespec.tv_sec)
-                    + Double(info.st_birthtimespec.tv_nsec) / 1_000_000_000))
+                createdAt: FolderLock.created(info))
             let discardedID = item.lastPathComponent.hasPrefix(".discarded-")
                 ? UUID(uuidString: String(item.lastPathComponent.dropFirst(".discarded-".count))) : nil
             guard DeliveryText.shouldRemove(candidate, now: now, clearAll: clearAll) ||
                     (discardedID != nil && candidate.isDirectory && !candidate.isSymlink && candidate.isOwnedByUser)
             else { continue }
+            // This app's own export or discard in progress finishes on its own.
+            if let id = discardedID ?? UUID(uuidString: item.lastPathComponent),
+               exporting[id] != nil || discarded[id] != nil { continue }
             let descriptor: Int32
             switch FolderLock.acquire(item) {
             case .locked(let locked): descriptor = locked
+            case .busy: left.busy += 1; continue
             case .skipped: continue
-            case .failed: failed = true; continue
+            case .failed: left.failed = true; continue
             }
             defer { close(descriptor) }
             var locked = stat()
             var named = stat()
             // Same lock + identity check as temporary export cleanup. Reject
-            // symlinks and replacements, and leave items another writer has locked.
+            // symlinks and replacements.
             guard fstat(descriptor, &locked) == 0, lstat(item.path, &named) == 0,
                   locked.st_ino == named.st_ino, locked.st_dev == named.st_dev,
                   named.st_mode & S_IFMT == S_IFDIR, named.st_uid == geteuid() else { continue }
-            do { try files.removeItem(at: item) } catch { failed = true }
+            do { try files.removeItem(at: item) } catch { left.failed = true }
         }
-        if failed { throw DeliveryFailure("Couldn’t remove some recent captures.") }
+        return left
     }
 
     private func prepareRoot() throws {

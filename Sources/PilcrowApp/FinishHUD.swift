@@ -15,17 +15,29 @@ final class FinishedCapture {
     private var stagedRecovery = false
     private(set) var isDiscarded = false
     private(set) var isSending = false
+    /// Review holds taken through this capture and not yet released.
+    private var holds = 0
+    /// LaunchServices and the handoff to the terminal; tests stand in for both.
+    private let apps: any AppLookup & Sendable
+    private let handoff: @MainActor (_ script: URL, _ terminal: URL) async throws -> Void
     private let log = Logger(subsystem: "org.pilcrow.app", category: "delivery")
     var agentText: String {
         DeliveryText.message(approvedText: approval.text, imagePaths: approval.imageURLs(in: approval.folder).map(\.path))
     }
 
-    init(approval: ApprovalExport, outbox: OutboxStore, exports: ExportStore, shellPath: String, published: Bool) {
+    init(approval: ApprovalExport, outbox: OutboxStore, exports: ExportStore, shellPath: String, published: Bool,
+         apps: any AppLookup & Sendable = WorkspaceApps(),
+         handoff: @escaping @MainActor (_ script: URL, _ terminal: URL) async throws -> Void = { script, terminal in
+             _ = try await NSWorkspace.shared.open([script], withApplicationAt: terminal,
+                                                   configuration: NSWorkspace.OpenConfiguration())
+         }) {
         self.approval = approval
         self.outbox = outbox
         self.exports = exports
         self.shellPath = shellPath
         self.published = published
+        self.apps = apps
+        self.handoff = handoff
     }
 
     /// Prepare all representations before clearing; never read clipboard contents.
@@ -67,11 +79,10 @@ final class FinishedCapture {
             let item = try await outbox.route(approval, destination: destination, project: project, shellPath: shellPath)
             if destination.command != nil {
                 let script = item.appendingPathComponent("send.command")
-                guard let terminal = await SendTerminal.resolve(for: script, in: WorkspaceApps()) else {
+                guard let terminal = await SendTerminal.resolve(for: script, in: apps) else {
                     throw DeliveryFailure("Couldn’t find Terminal. The capture was kept.")
                 }
-                _ = try await NSWorkspace.shared.open([script],
-                    withApplicationAt: terminal, configuration: NSWorkspace.OpenConfiguration())
+                try await handoff(script, terminal)
             }
             log.notice("Delivery destination \(destination.rawValue, privacy: .public): succeeded")
             return retentionFailed
@@ -113,22 +124,30 @@ final class FinishedCapture {
     }
 
     /// Protect this capture's files before Review shows it, against retention here and in any
-    /// other running Pilcrow, until `release`. False once retention or Clear removed them.
-    /// A words-only capture that never had a folder is still available.
-    func hold() async -> Bool {
+    /// other running Pilcrow, until `release`. Gone once retention or Clear removed them, or when
+    /// a first Review comes more than 24 hours after Finish; a Review already holding it keeps
+    /// it. A words-only capture that never had a folder is still available until then.
+    func hold(now: Date = Date()) async -> ReviewHold {
+        if holds == 0, now.timeIntervalSince(approval.finishedAt) > DeliveryText.retention { return .gone }
+        let result = await acquire(now: now)
+        if result == .held { holds += 1 }
+        return result
+    }
+
+    private func acquire(now: Date) async -> ReviewHold {
         guard approval.folder != outbox.folder(for: approval.id) else {
-            return await outbox.hold(approval.id, requireItem: published || !approval.attachments.isEmpty)
+            return await outbox.hold(approval.id, requireItem: published || !approval.attachments.isEmpty, now: now)
         }
-        guard await exports.hold(approval.folder) else { return false }
-        // A send publishes this recovery copy to the outbox; hold that item as well.
-        guard await outbox.hold(approval.id, requireItem: false) else {
-            await exports.release(approval.folder)
-            return false
-        }
-        return true
+        guard await exports.hold(approval.folder, now: now) else { return .gone }
+        // A send publishes this recovery copy to the outbox; hold that item as well. While the
+        // outbox is unavailable there is no item yet, and the send that publishes it locks it.
+        let outboxHold = await outbox.hold(approval.id, requireItem: false, now: now)
+        if outboxHold != .held { await exports.release(approval.folder) }
+        return outboxHold
     }
 
     func release() async {
+        holds = max(0, holds - 1)
         if approval.folder != outbox.folder(for: approval.id) { await exports.release(approval.folder) }
         await outbox.release(approval.id)
     }

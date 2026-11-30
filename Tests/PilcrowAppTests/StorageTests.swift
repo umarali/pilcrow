@@ -61,12 +61,13 @@ final class StorageTests: XCTestCase {
         let store = OutboxStore(root: scratch.appendingPathComponent("Pilcrow/Outbox"))
         let held = UUID(), other = UUID(), recent = UUID()
         for id in [held, other, recent] {
-            let item = try await store.prepare(id)
+            _ = try await store.prepare(id)
             await store.releaseExport(id)
-            if id != recent { try backdate(item, hours: 25) }
         }
+        // Review opened before the capture expired.
         let holding = await store.hold(held)
-        XCTAssertTrue(holding)
+        XCTAssertEqual(holding, .held)
+        for id in [held, other] { try backdate(store.folder(for: id), hours: 25) }
         var pruned = await store.pruneBeforeSend()
         XCTAssertTrue(pruned)
         XCTAssertTrue(exists(store.folder(for: held)), "Review still shows this capture")
@@ -120,17 +121,18 @@ final class StorageTests: XCTestCase {
         let id = UUID()
         let item = try await store.prepare(id)
         await store.releaseExport(id)
-        try backdate(item, hours: 25)
         let capture = FinishedCapture(approval: approval(id, folder: item), outbox: store, exports: exports,
                                       shellPath: "/bin/zsh", published: true)
         var held = await capture.hold()
-        XCTAssertTrue(held)
+        XCTAssertEqual(held, .held)
+        // Review stays open past 24 hours.
+        try backdate(item, hours: 25)
         _ = await store.pruneBeforeSend()
         _ = await other.pruneBeforeSend()
         XCTAssertTrue(exists(item), "Neither store removes a capture Review shows")
-        // A second Review open and one close still leave it held.
-        held = await capture.hold()
-        XCTAssertTrue(held)
+        // A second Review open and one close still leave it held, even past 24 hours.
+        held = await capture.hold(now: Date().addingTimeInterval(25 * 60 * 60))
+        XCTAssertEqual(held, .held)
         await capture.release()
         _ = await other.pruneBeforeSend()
         XCTAssertTrue(exists(item))
@@ -162,31 +164,31 @@ final class StorageTests: XCTestCase {
             let capture = FinishedCapture(approval: approval(id, folder: item), outbox: store, exports: exports,
                                           shellPath: "/bin/zsh", published: true)
             let held = await capture.hold()
-            XCTAssertFalse(held, "Review must not open on deleted files")
+            XCTAssertEqual(held, .gone, "Review must not open on deleted files")
         }
 
         // The same for a recovery copy, in both orders.
         let copy = try await exports.prepare()
         await exports.retain(copy)
-        try backdate(copy, hours: 25)
         let recovered = FinishedCapture(approval: approval(UUID(), folder: copy), outbox: store, exports: exports,
                                         shellPath: "/bin/zsh", published: false)
         var held = await recovered.hold()
-        XCTAssertTrue(held)
+        XCTAssertEqual(held, .held)
+        try backdate(copy, hours: 25)
         await exports.removeStale()
         XCTAssertTrue(exists(copy), "Review still shows this copy")
         await recovered.release()
         await exports.removeStale()
         XCTAssertFalse(exists(copy))
         held = await recovered.hold()
-        XCTAssertFalse(held)
+        XCTAssertEqual(held, .gone)
 
         // A words-only capture that never had a folder has nothing to lose.
         let wordsOnly = UUID()
         let text = FinishedCapture(approval: approval(wordsOnly, folder: store.folder(for: wordsOnly)), outbox: store,
                                    exports: exports, shellPath: "/bin/zsh", published: false)
         held = await text.hold()
-        XCTAssertTrue(held)
+        XCTAssertEqual(held, .held)
         await text.release()
     }
 
@@ -205,14 +207,15 @@ final class StorageTests: XCTestCase {
         let recovered = FinishedCapture(approval: approval(UUID(), folder: copy), outbox: store, exports: exports,
                                         shellPath: "/bin/zsh", published: false)
         var held = await published.hold()
-        XCTAssertTrue(held)
+        XCTAssertEqual(held, .held)
         held = await recovered.hold()
-        XCTAssertTrue(held)
+        XCTAssertEqual(held, .held)
         var has = await store.hasClearableCaptures()
         XCTAssertTrue(has, "Settings offers Clear for the capture Review shows")
-        try await store.prune(clearAll: true)
+        let left = await store.prune(clearAll: true)
+        XCTAssertEqual(left, Leftovers())
         let removed = await exports.removeStale(clearAll: true)
-        XCTAssertTrue(removed)
+        XCTAssertEqual(removed, Leftovers())
         XCTAssertFalse(exists(item))
         XCTAssertFalse(exists(copy))
         await published.release()
@@ -240,8 +243,9 @@ final class StorageTests: XCTestCase {
             attachments: [.init(name: "frame-1.png", kind: .frame)], imageData: [Data("synthetic".utf8)], marks: [],
             spokenSummary: "", hudAnchor: .zero, finishStartedAt: 0, finishedAt: finishedAt)
         let capture = FinishedCapture(approval: late, outbox: store, exports: exports, shellPath: "/bin/zsh", published: false)
-        let held = await capture.hold()
-        XCTAssertTrue(held, "Review is showing the recovery copy")
+        // Review opened an hour after Finish and stayed open.
+        let held = await capture.hold(now: finishedAt.addingTimeInterval(60 * 60))
+        XCTAssertEqual(held, .held, "Review is showing the recovery copy")
         let project = try folder("project")
         _ = try await store.create(late, imageData: late.imageData, destination: .clipboard, project: nil, shellPath: "/bin/zsh")
         let item = try await store.route(late, destination: .claudeCode, project: project, shellPath: "/bin/zsh")
@@ -355,13 +359,13 @@ final class StorageTests: XCTestCase {
         let earlier = try await exports.prepare()
         await exports.retain(earlier)
         let otherRun = try folder("pilcrow-recovery-" + UUID().uuidString)
-        try backdate(held, hours: 25)
-        try backdate(earlier, hours: 25)
-
+        // Review opened before the copy expired.
         let holding = await exports.hold(held)
         XCTAssertTrue(holding)
+        try backdate(held, hours: 25)
+        try backdate(earlier, hours: 25)
         var removed = await exports.removeStale()
-        XCTAssertTrue(removed)
+        XCTAssertEqual(removed, Leftovers())
         XCTAssertTrue(exists(held), "Review still shows this copy")
         XCTAssertFalse(exists(earlier), "Nothing points to an expired earlier copy")
         XCTAssertTrue(exists(otherRun))
@@ -374,7 +378,7 @@ final class StorageTests: XCTestCase {
         defer { close(descriptor) }
 
         removed = await exports.removeStale(clearAll: true)
-        XCTAssertTrue(removed)
+        XCTAssertEqual(removed, Leftovers(busy: 1), "Clear reports the copy another Pilcrow is using")
         XCTAssertFalse(exists(held))
         XCTAssertFalse(exists(otherRun))
         XCTAssertTrue(exists(locked))
@@ -392,7 +396,7 @@ final class StorageTests: XCTestCase {
         try FileManager.default.removeItem(at: gone)
 
         let removed = await exports.removeStale()
-        XCTAssertTrue(removed)
+        XCTAssertEqual(removed, Leftovers())
         var held = await exports.holds(gone)
         XCTAssertFalse(held, "A copy that no longer exists is no longer tracked")
         held = await exports.holds(recent)
@@ -416,7 +420,7 @@ final class StorageTests: XCTestCase {
 
         let exports = ExportStore(temporary: scratch)
         let removed = await exports.removeStale(clearAll: true)
-        XCTAssertFalse(removed, "Clear must not report success while a copy remains")
+        XCTAssertEqual(removed, Leftovers(failed: true), "Clear must not report success while a copy remains")
         XCTAssertFalse(exists(clearable))
         XCTAssertTrue(exists(unreadable))
         let has = await exports.hasRecoveryCopies()
@@ -424,7 +428,7 @@ final class StorageTests: XCTestCase {
 
         XCTAssertEqual(chmod(unreadable.path, 0o700), 0)
         let retried = await exports.removeStale(clearAll: true)
-        XCTAssertTrue(retried)
+        XCTAssertEqual(retried, Leftovers())
         XCTAssertFalse(exists(unreadable))
     }
 
@@ -441,23 +445,24 @@ final class StorageTests: XCTestCase {
         XCTAssertEqual(chmod(locked.path, 0), 0)
         defer { chmod(locked.path, 0o700) }
 
-        do {
-            try await store.prune(clearAll: true)
-            XCTFail("Clear must not report success while a capture remains")
-        } catch {}
+        var left = await store.prune(clearAll: true)
+        XCTAssertEqual(left, Leftovers(failed: true), "Clear must not report success while a capture remains")
         XCTAssertFalse(exists(store.folder(for: clearable)))
         XCTAssertTrue(exists(locked))
         let has = await store.hasClearableCaptures()
         XCTAssertTrue(has, "Clear stays available for a retry")
 
-        // Another running Pilcrow's lock is a deliberate skip, not a failure.
+        // Another running Pilcrow's lock is not a failure. Clear leaves the capture, says so
+        // and stays available.
         XCTAssertEqual(chmod(locked.path, 0o700), 0)
         let descriptor = open(locked.path, O_RDONLY | O_DIRECTORY)
         XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
-        try await store.prune(clearAll: true)
+        left = await store.prune(clearAll: true)
+        XCTAssertEqual(left, Leftovers(busy: 1))
         XCTAssertTrue(exists(locked))
         close(descriptor)
-        try await store.prune(clearAll: true)
+        left = await store.prune(clearAll: true)
+        XCTAssertEqual(left, Leftovers())
         XCTAssertFalse(exists(locked))
     }
 
@@ -487,13 +492,14 @@ final class StorageTests: XCTestCase {
         has = await exports.hasRecoveryCopies()
         XCTAssertTrue(has, "A copy from an earlier run")
 
-        // Another running Pilcrow keeps its own copy locked, and Clear skips it.
+        // Another running Pilcrow keeps its own copy locked. Clear can't remove it, so Clear stays
+        // available to try again once that Pilcrow lets go.
         let descriptor = open(leftover.path, O_RDONLY | O_DIRECTORY)
         XCTAssertGreaterThanOrEqual(descriptor, 0)
         XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
         defer { close(descriptor) }
         has = await exports.hasRecoveryCopies()
-        XCTAssertFalse(has)
+        XCTAssertTrue(has)
         XCTAssertTrue(exists(leftover), "Asking never removes anything")
     }
 }
