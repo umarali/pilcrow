@@ -18,7 +18,30 @@ final class CaptureExclusionTests: XCTestCase {
     func testListedApplicationIsLeftOutWhole() {
         let plan = CaptureExclusion.plan(processID: pid, listedApplications: [other, pid],
                                          listedWindows: listed(10, 11), own: [canvas, pill, caption])
-        XCTAssertEqual(plan, CaptureExclusion(windows: nil))
+        XCTAssertEqual(plan, CaptureExclusion(applications: [pid]))
+    }
+
+    func testWholeApplicationExclusionCoversBothCopiesButKeepsOtherApps() {
+        let peer: pid_t = 73
+        let plan = CaptureExclusion.plan(processID: pid, peerProcessIDs: [peer],
+                                         listedApplications: [pid, other, peer], listedWindows: [], own: [caption])
+        XCTAssertEqual(plan, CaptureExclusion(applications: [pid, peer]))
+    }
+
+    func testWindowOwnerIdentifiesAnOtherwiseUnlistedPeer() {
+        let windows = [CaptureExclusion.ListedWindow(id: 22, ownerProcessID: 73, ownerBundleID: "org.pilcrow.app")]
+        let plan = CaptureExclusion.plan(processID: pid, listedApplications: [pid, other],
+                                         listedWindows: windows, own: [caption])
+        XCTAssertTrue(plan.missesPeer)
+    }
+
+    func testListedPeerIsExcludedWithLocalWindowFallback() {
+        let peer: pid_t = 73
+        // Even a conflicting owner for a local window number cannot re-include the peer's window.
+        let plan = CaptureExclusion.plan(processID: pid, peerProcessIDs: [peer], listedApplications: [other, peer],
+                                         listedWindows: listed(10, owner: pid) + listed(11, owner: peer) + listed(50, owner: other),
+                                         own: [canvas, pill, caption])
+        XCTAssertEqual(plan, CaptureExclusion(applications: [peer], windows: [10], holdsCaption: true))
     }
 
     func testCompleteInventoryLeavesOutEveryPilcrowWindow() {
@@ -203,6 +226,27 @@ final class FallbackStillTests: XCTestCase {
         guard case .failed(let failure) = outcome else { return XCTFail("Took a still") }
         XCTAssertEqual(failure, .unavailable)
         XCTAssertEqual(caption.requests, 0)
+    }
+
+    func testMissingPeerSkipsTheShotEvenWhenItHasListedWindows() async {
+        let exclude = CaptureExclusion.plan(processID: 1, peerProcessIDs: [2], listedApplications: [1],
+                                            listedWindows: [.init(id: 20, ownerProcessID: 2)], own: [])
+        let result = await capture(exclude, caption: FakeCaption()) { XCTFail("Unlisted peer could open another window") }
+        guard case .failed(.unavailable) = result else { return XCTFail("Expected an unavailable still") }
+    }
+
+    func testPeerAppearingDuringShotDiscardsPixelsUnlessItsProcessWasExcluded() async {
+        for peerWasExcluded in [false, true] {
+            let plan = CaptureExclusion(applications: peerWasExcluded ? [1, 2] : [1])
+            var runningPeers = Set<pid_t>()
+            var fake = source(plan) { runningPeers.insert(2) }
+            fake.peerProcessIDs = { runningPeers }
+            let result = await Capture.frame(frame, scale: 2, holdCaption: { true }, source: fake)
+            switch (peerWasExcluded, result) {
+            case (true, .image), (false, .failed(.unavailable)): break
+            default: XCTFail("Wrong outcome for peer in filter: \(peerWasExcluded)")
+            }
+        }
     }
 
     private static func image(width: Int, height: Int) -> CGImage? {

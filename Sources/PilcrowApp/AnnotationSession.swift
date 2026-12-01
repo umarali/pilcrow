@@ -48,7 +48,6 @@ final class AnnotationSession {
     private var pass = 1
     private var hint = SessionHint(previousCount: 3)
     private var ended = false
-    private var finishStartedAt: TimeInterval = 0
     private var hudAnchor = CGRect.zero
     private let outbox: OutboxStore
     private let exports: ExportStore
@@ -400,7 +399,8 @@ final class AnnotationSession {
 
     func finish(_ trigger: Trigger) {
         guard !ended else { return }
-        finishStartedAt = ProcessInfo.processInfo.systemUptime
+        let finishedAt = Date()
+        let finishStartedAt = ProcessInfo.processInfo.systemUptime
         ended = true
         closeLiveWords()
         // Use the display under the pointer at Finish, including speech-only sessions.
@@ -434,11 +434,11 @@ final class AnnotationSession {
                 completed(nil, "Nothing to send")
                 return
             }
-            await export(message)
+            await export(message, finishedAt: finishedAt, finishStartedAt: finishStartedAt)
         }
     }
 
-    private func export(_ message: OutgoingMessage) async {
+    private func export(_ message: OutgoingMessage, finishedAt: Date, finishStartedAt: TimeInterval) async {
         let timedOut = captureFailures.values.count { $0 == .timedOut }
         let invalid = captureFailures.values.count { $0 == .invalidCapture }
         let missing = message.failedImages.count
@@ -451,9 +451,9 @@ final class AnnotationSession {
         let id = UUID()
         let folder: URL
         do {
-            folder = try await outbox.prepare(id)
+            folder = try await outbox.prepare(id, finishedAt: finishedAt)
         } catch {
-            do { folder = try await exports.prepare(id) }
+            do { folder = try await exports.prepare(id, finishedAt: finishedAt) }
             catch {
                 stateLog.error("Could not prepare a recovery export folder")
                 // Text can still be copied even when no storage is writable.
@@ -461,7 +461,7 @@ final class AnnotationSession {
                 completed(ApprovalExport(id: id, folder: outbox.folder(for: id),
                     text: DeliveryText.approved(coreText: message.text, failedImages: message.attachments),
                     attachments: [], imageData: [], marks: [], spokenSummary: spoken,
-                    hudAnchor: hudAnchor, finishStartedAt: finishStartedAt, finishedAt: Date()), "Couldn’t save capture")
+                    hudAnchor: hudAnchor, finishStartedAt: finishStartedAt, finishedAt: finishedAt), "Couldn’t save capture")
                 return
             }
         }
@@ -493,6 +493,6 @@ final class AnnotationSession {
         completed(ApprovalExport(id: id, folder: folder, text: text, attachments: attachments,
             imageData: result.attachments.compactMap { result.imageData[$0] }, marks: marks,
             spokenSummary: list.transcript, hudAnchor: hudAnchor, finishStartedAt: finishStartedAt,
-            finishedAt: Date()), summary + notes)
+            finishedAt: finishedAt), summary + notes)
     }
 }

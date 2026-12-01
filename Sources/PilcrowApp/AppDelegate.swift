@@ -47,7 +47,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var quitting = false
     /// Review waits for the store to protect its capture before it shows.
     private var openingReview = false
-    private var deliveryBusy: Bool { openingReview || finishedCapture?.isSending == true || preview?.isSending == true }
+    private var removingCapture = false
+    private var deliveryBusy: Bool { removingCapture || openingReview || finishedCapture?.isSending == true || preview?.isSending == true }
     private var displayLayout: [CGDirectDisplayID: DisplayLayout] = [:]
     /// Start is waiting for its permission check. Internal for tests.
     var checkingStart = false
@@ -423,10 +424,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hud?.dismiss()
         hud = nil
         finishedCapture = nil
-        showResult("Discarded capture")
+        removingCapture = true
+        showResult("Removing capture…")
         Task {
-            do { try await capture.finishDiscard() }
-            catch { showResult("Couldn’t remove capture") }
+            defer { removingCapture = false; settings?.refreshCaptures() }
+            do {
+                try await capture.finishDiscard()
+                showResult("Discarded capture")
+            } catch {
+                showResult("Couldn’t remove capture. Retry in Settings → Clear.")
+            }
         }
     }
 

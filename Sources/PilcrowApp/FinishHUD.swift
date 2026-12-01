@@ -74,9 +74,7 @@ final class FinishedCapture {
                 // Keep recovery paths valid for the text already on the clipboard.
                 published = true
             }
-            let item = try await outbox.route(approval, destination: destination, project: project, shellPath: shellPath)
-            if destination.command != nil {
-                let script = item.appendingPathComponent("send.command")
+            if let script = try await outbox.route(approval, destination: destination, project: project, shellPath: shellPath) {
                 guard let terminal = await SendTerminal.resolve(for: script, in: apps) else {
                     throw DeliveryFailure("Couldn’t find Terminal. The capture was kept.")
                 }
@@ -117,8 +115,16 @@ final class FinishedCapture {
         guard isDiscarded, !isSending else { return }
         isSending = true
         defer { isSending = false }
-        if stagedOutbox { try await outbox.finishDiscard(approval.id); stagedOutbox = false }
-        if stagedRecovery { await exports.discard(approval.folder); stagedRecovery = false }
+        var failure: Error?
+        if stagedOutbox {
+            do { try await outbox.finishDiscard(approval.id); stagedOutbox = false }
+            catch { failure = error }
+        }
+        if stagedRecovery {
+            if await exports.discard(approval.folder) { stagedRecovery = false }
+            else { failure = DeliveryFailure("Couldn’t remove recovery copy") }
+        }
+        if let failure { throw failure }
     }
 
     /// Protect this capture's files before Review shows it, against retention here and in any

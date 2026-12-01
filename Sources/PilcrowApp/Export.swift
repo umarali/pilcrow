@@ -22,11 +22,9 @@ actor ExportStore {
 
     /// The folder is named after the capture, so Clear counts a capture kept both here and in
     /// the outbox once.
-    func prepare(_ id: UUID = UUID()) throws -> URL {
+    func prepare(_ id: UUID = UUID(), finishedAt: Date? = nil) throws -> URL {
         let folder = temporary.appendingPathComponent("pilcrow-recovery-" + id.uuidString, isDirectory: true)
-        try files.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        guard let descriptor = lockOwnedDirectory(folder) else { throw Export.Failure.directory }
-        folders[folder] = descriptor
+        folders[folder] = try FolderLock.create(folder, finishedAt: finishedAt)
         return folder
     }
 
@@ -34,12 +32,15 @@ actor ExportStore {
         for folder in Array(folders.keys) where folder != latest && !retained.contains(folder) { discard(folder) }
     }
 
-    func discard(_ folder: URL) {
-        guard let descriptor = folders[folder], remove(staged[folder] ?? folder, lockedBy: descriptor) else { return }
+    @discardableResult
+    func discard(_ folder: URL) -> Bool {
+        guard let descriptor = folders[folder] else { return true }
+        guard remove(staged[folder] ?? folder, lockedBy: descriptor) else { return false }
         staged.removeValue(forKey: folder)
         retained.remove(folder)
         folders.removeValue(forKey: folder)
         close(descriptor)
+        return true
     }
 
     /// Recovery exports survive new sessions and Quit. Discard, Clear and 24-hour retention remove them.
@@ -87,7 +88,7 @@ actor ExportStore {
             folder = approval.folder
             retain(folder)
         } else {
-            folder = try prepare(approval.id)
+            folder = try prepare(approval.id, finishedAt: approval.finishedAt)
             // Keep even a partial recovery on error; the original is also retained.
             retain(folder)
             for (attachment, bytes) in zip(approval.attachments, approval.imageData) {
@@ -171,19 +172,6 @@ actor ExportStore {
         return now.timeIntervalSince(FolderLock.created(info)) > DeliveryText.retention
     }
 
-    private func lockOwnedDirectory(_ folder: URL) -> Int32? {
-        // A running Pilcrow instance holds this lock while it owns the directory.
-        let descriptor = open(folder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard descriptor >= 0 else { return nil }
-        var info = stat()
-        guard fstat(descriptor, &info) == 0, info.st_uid == geteuid(),
-              flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
-            close(descriptor)
-            return nil
-        }
-        return descriptor
-    }
-
     private func remove(_ folder: URL, lockedBy descriptor: Int32) -> Bool {
         // Check that the path still names the directory we locked before deleting it.
         var locked = stat()
@@ -207,7 +195,7 @@ enum Export {
     static let voiceDataLimit = 999_999
     private static let log = Logger(subsystem: "org.pilcrow.app", category: "export")
 
-    enum Failure: Error { case directory, missingSource, render, crop, encode }
+    enum Failure: Error { case missingSource, render, crop, encode }
 
     struct Result: Sendable {
         let attachments: [String]

@@ -13,7 +13,15 @@ protocol AnalyzerPreparation: AnyObject {
     func cancelAnalyzer() async
 }
 
-extension VoiceSegment: AnalyzerPreparation {}
+@MainActor
+protocol NarrationSegment: AnalyzerPreparation {
+    var outcome: VoiceSegment.Outcome? { get }
+    func abort()
+    func abortForBacklog()
+    func run(_ conversion: VoiceAudio.Conversion, timing: VoiceTiming) async -> VoiceSegment.Outcome
+}
+
+extension VoiceSegment: NarrationSegment {}
 
 @MainActor
 final class VoiceNarration {
@@ -112,7 +120,7 @@ final class VoiceNarration {
     private var defaultInputListener: AudioObjectPropertyListenerBlock?
     private var input: Input?
     private var route = 0
-    private var currentSegment: VoiceSegment?
+    private var currentSegment: (any NarrationSegment)?
     private var restarts = RetryWindow(duration: .seconds(60))
     private var transcript = Transcript()
     private var waiter: CheckedContinuation<Void, Never>?
@@ -190,17 +198,8 @@ final class VoiceNarration {
                 fail(.conversion)
                 return
             }
-            currentSegment = segment
-            if needsPreparation {
-                // Later segments get the same limit as warm-up. A failure ends the segment as an analyzer
-                // failure, as a failed prepare inside run did, unless something already ended it.
-                do { _ = try await Self.prepare(segment, in: format, within: Self.preparationLimit) }
-                catch {
-                    guard !Task.isCancelled else { return }
-                    segment.abort()
-                }
-            }
-            let outcome = await segment.run(conversion, format: format, timing: timing)
+            let outcome = await runSegment(segment, needsPreparation: needsPreparation, conversion: conversion,
+                                           format: format, timing: timing)
             guard !Task.isCancelled else { return }
             if case .drainTimedOut = outcome {
                 transcript.retainTimedOutTail()
@@ -215,17 +214,35 @@ final class VoiceNarration {
             case .discardRoute, .recover:
                 if action == .discardRoute { audio.discard(route: first.route) }
                 voiceLog.notice("Retiring interrupted microphone segment")
-                // Cancellation must not hold up the buffered input for the next segment.
-                Task { await segment.cancelAnalyzer() }
             case .stop(let failure):
                 fail(failure)
-                Task { await segment.cancelAnalyzer() }
                 return
             }
             previousEnd = await conversion.endUptime
             guard !Task.isCancelled else { return }
-            currentSegment = nil
         }
+    }
+
+    /// Preparation owns shutdown until it succeeds. Once analysis starts, its outcome owns
+    /// shutdown. Stop and backlog only end the segment, so they cannot queue a second shutdown.
+    func runSegment(_ segment: any NarrationSegment, needsPreparation: Bool, conversion: VoiceAudio.Conversion,
+                    format: AVAudioFormat, timing: VoiceTiming, within limit: Duration = preparationLimit,
+                    abandoned: AbandonedPreparations = .shared) async -> VoiceSegment.Outcome {
+        currentSegment = segment
+        defer { currentSegment = nil }
+        if needsPreparation {
+            do { _ = try await Self.prepare(segment, in: format, within: limit, abandoned: abandoned) }
+            catch {
+                // Backlog or Stop may already have ended the segment while preparation was waiting.
+                return segment.outcome ?? .failed(.analyzer)
+            }
+        }
+        let outcome = await segment.run(conversion, timing: timing)
+        if outcome != .finished {
+            // A stuck shutdown must not delay the next route or Stop.
+            Task { await segment.cancelAnalyzer() }
+        }
+        return outcome
     }
 
     private static let preparationLimit: Duration = .seconds(10)
@@ -322,7 +339,6 @@ final class VoiceNarration {
                 }
                 waiter.worker = Task { @MainActor in
                     defer { waiter.workEnded() }
-                    let result: Result<AVAudioFormat, Error>
                     do {
                         let found: AVAudioFormat? = if let known { known } else { await segment.preferredFormat() }
                         guard let format = found else { throw VoiceFailure.analyzer }
@@ -333,13 +349,16 @@ final class VoiceNarration {
                         }
                         waiter.shutdown = { await segment.cancelAnalyzer() }
                         try await segment.prepare(in: format)
-                        result = .success(format)
+                        deadline.cancel()
+                        // Preparation can finish after the early shutdown. Both calls belong to
+                        // the waiter and its slot stays taken until both return.
+                        if !waiter.resume(with: .success(format)) { await segment.cancelAnalyzer() }
                     } catch {
-                        result = .failure(error)
+                        deadline.cancel()
+                        // A partial preparation may also need cleanup after a framework error.
+                        // If a timeout or Stop already took ownership, it has requested shutdown.
+                        _ = waiter.giveUp(with: error, counting: abandoned)
                     }
-                    deadline.cancel()
-                    // The early shutdown request may have come too soon to stick.
-                    if !waiter.resume(with: result), case .success = result { await segment.cancelAnalyzer() }
                 }
             }
         } onCancel: {
@@ -577,10 +596,7 @@ final class VoiceNarration {
         stopWatchingDefaultInput()
         audio.finish(discarding: true)
         analysis?.cancel()
-        if let currentSegment {
-            currentSegment.abort()
-            Task { await currentSegment.cancelAnalyzer() }
-        }
+        currentSegment?.abort()
         settle()
     }
 

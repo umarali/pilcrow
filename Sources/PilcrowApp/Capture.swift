@@ -18,9 +18,12 @@ enum CaptureOutcome: Sendable {
 
 /// What a still leaves out so that no Pilcrow window reaches the PNG.
 struct CaptureExclusion: Equatable {
+    static let bundleID = "org.pilcrow.app"
+
     struct ListedWindow {
         let id: CGWindowID
         let ownerProcessID: pid_t?
+        var ownerBundleID: String?
     }
 
     struct OwnWindow {
@@ -30,8 +33,12 @@ struct CaptureExclusion: Equatable {
         let isCaption: Bool
     }
 
-    /// Nil when ScreenCaptureKit lists Pilcrow, so the filter leaves out the whole app.
-    var windows: Set<CGWindowID>?
+    /// Exclude each listed Pilcrow process, including any windows it opens after enumeration.
+    var applications: Set<pid_t> = []
+    /// Windows to exclude when this process is missing from the application inventory.
+    var windows: Set<CGWindowID> = []
+    /// Another running Pilcrow is missing from the filter and we cannot hide its windows.
+    var missesPeer = false
     /// The caption is not among `windows` and can appear before the still, so it stays hidden.
     var holdsCaption = false
     /// A visible Pilcrow window is not among `windows`, so the still would show it.
@@ -40,13 +47,27 @@ struct CaptureExclusion: Equatable {
     /// Without the app in the inventory, the filter can leave out only listed windows. The caption
     /// appears by itself during a session, so it is held hidden when it is not listed. Settings,
     /// Review and the receipt can't open during a session, so only a visible one blocks the still.
-    static func plan(processID: pid_t, listedApplications: [pid_t], listedWindows: [ListedWindow],
-                     own: [OwnWindow]) -> CaptureExclusion {
-        if listedApplications.contains(processID) { return CaptureExclusion(windows: nil) }
+    static func plan(processID: pid_t, peerProcessIDs: Set<pid_t> = [], listedApplications: [pid_t],
+                     listedWindows: [ListedWindow], own: [OwnWindow]) -> CaptureExclusion {
+        let listed = Set(listedApplications)
+        // A window can identify its owner even when the application list omits it.
+        let windowCopies = listedWindows.filter { $0.ownerBundleID == bundleID }.compactMap(\.ownerProcessID)
+        let peers = peerProcessIDs.union(windowCopies).subtracting([processID])
+        let applications = peers.union([processID]).intersection(listed)
+        let missesPeer = !peers.isSubset(of: listed)
+        if applications.contains(processID) {
+            return CaptureExclusion(applications: applications, missesPeer: missesPeer)
+        }
         let ownIDs = Set(own.compactMap(\.id))
-        let excluded = Set(listedWindows.filter { $0.ownerProcessID == processID || ownIDs.contains($0.id) }.map(\.id))
-        let missing = own.filter { window in window.id.map { !excluded.contains($0) } ?? true }
-        return CaptureExclusion(windows: excluded,
+        let ownWindows = listedWindows.filter { $0.ownerProcessID == processID || ownIDs.contains($0.id) }
+        let listedIDs = Set(ownWindows.map(\.id))
+        let missing = own.filter { window in window.id.map { !listedIDs.contains($0) } ?? true }
+        // An exception already owned by an excluded app would re-include that window.
+        let excluded = Set(ownWindows.filter { window in
+            guard let owner = window.ownerProcessID else { return true }
+            return !applications.contains(owner)
+        }.map(\.id))
+        return CaptureExclusion(applications: applications, windows: excluded, missesPeer: missesPeer,
                                 holdsCaption: missing.contains(where: \.isCaption),
                                 missesVisibleWindow: missing.contains { $0.isVisible && !$0.isCaption })
     }
@@ -191,6 +212,10 @@ enum Capture {
             return .failed(.unavailable)
         }
 
+        guard !listing.exclusion.missesPeer else {
+            log.notice("A running Pilcrow is missing from shareable applications; no still")
+            return .failed(.unavailable)
+        }
         if listing.exclusion.missesVisibleWindow {
             log.notice("A visible Pilcrow window is missing from shareable content; no still")
             return .failed(.unavailable)
@@ -208,6 +233,11 @@ enum Capture {
             return failure(at: "captureImage", error: error, hasAccess: source.hasAccess)
         }
         guard !Task.isCancelled else { return .failed(.cancelled) }
+        // A second copy may have launched while ScreenCaptureKit was taking the still.
+        guard source.peerProcessIDs().isSubset(of: listing.exclusion.applications) else {
+            log.notice("Another Pilcrow appeared during capture; discarding the still")
+            return .failed(.unavailable)
+        }
         return .image(image, uptime: ProcessInfo.processInfo.systemUptime)
     }
 
@@ -236,10 +266,15 @@ enum Capture {
     }
 
     private static func exclusion(in content: SCShareableContent) -> CaptureExclusion {
-        CaptureExclusion.plan(
-            processID: ProcessInfo.processInfo.processIdentifier,
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let listedCopies = content.applications.filter { $0.bundleIdentifier == CaptureExclusion.bundleID }.map(\.processID)
+        return CaptureExclusion.plan(
+            processID: pid, peerProcessIDs: peerProcessIDs().union(listedCopies).subtracting([pid]),
             listedApplications: content.applications.map(\.processID),
-            listedWindows: content.windows.map { .init(id: $0.windowID, ownerProcessID: $0.owningApplication?.processID) },
+            listedWindows: content.windows.map {
+                .init(id: $0.windowID, ownerProcessID: $0.owningApplication?.processID,
+                      ownerBundleID: $0.owningApplication?.bundleIdentifier)
+            },
             own: NSApp.windows.map {
                 .init(id: $0.windowNumber > 0 ? CGWindowID(exactly: $0.windowNumber) : nil,
                       isVisible: $0.isVisible, isCaption: $0 is LiveWordsPanel)
@@ -248,13 +283,15 @@ enum Capture {
 
     private static func filter(_ exclusion: CaptureExclusion, for display: SCDisplay,
                                in content: SCShareableContent) -> SCContentFilter {
-        let pid = ProcessInfo.processInfo.processIdentifier
-        if exclusion.windows == nil, let app = content.applications.first(where: { $0.processID == pid }) {
-            return SCContentFilter(display: display, excludingApplications: [app], exceptingWindows: [])
-        }
-        log.info("Pilcrow missing from shareable applications; excluding its windows")
-        let ids = exclusion.windows ?? []
-        return SCContentFilter(display: display, excludingWindows: content.windows.filter { ids.contains($0.windowID) })
+        let apps = content.applications.filter { exclusion.applications.contains($0.processID) }
+        let windows = content.windows.filter { exclusion.windows.contains($0.windowID) }
+        if apps.isEmpty { return SCContentFilter(display: display, excludingWindows: windows) }
+        return SCContentFilter(display: display, excludingApplications: apps, exceptingWindows: windows)
+    }
+
+    fileprivate static func peerProcessIDs() -> Set<pid_t> {
+        let copies = NSRunningApplication.runningApplications(withBundleIdentifier: CaptureExclusion.bundleID)
+        return Set(copies.map(\.processIdentifier)).subtracting([ProcessInfo.processInfo.processIdentifier])
     }
 
     private static func failure(at step: String, error: Error,
@@ -288,10 +325,14 @@ struct StillSource {
     /// The display's current size in points and backing scale, if it is still attached.
     var screen: @MainActor (_ displayID: CGDirectDisplayID) -> (size: CGSize, scale: CGFloat)?
 
+    /// Read again after the shot to catch a copy launched since the shareable-content inventory.
+    var peerProcessIDs: @MainActor () -> Set<pid_t> = { [] }
+
     static let screenCaptureKit = StillSource(
         hasAccess: { CGPreflightScreenCaptureAccess() },
         list: { try await Capture.listScreenCaptureKit($0) },
         screen: { id in
             NSScreen.screens.first(where: { $0.displayID == id }).map { ($0.frame.size, $0.backingScaleFactor) }
-        })
+        },
+        peerProcessIDs: { Capture.peerProcessIDs() })
 }

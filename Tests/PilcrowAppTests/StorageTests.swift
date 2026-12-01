@@ -226,6 +226,29 @@ final class StorageTests: XCTestCase {
 
     // MARK: Review · a late retry keeps the Finish date
 
+    func testBothStoresExpirePreparedFoldersFromFinishTime() async throws {
+        let store = OutboxStore(root: scratch.appendingPathComponent("Pilcrow/Outbox"))
+        let exports = ExportStore(temporary: scratch)
+        let id = UUID(), finishedAt = Date().addingTimeInterval(-3600)
+        let item = try await store.prepare(id, finishedAt: finishedAt)
+        let recovery = try await exports.prepare(id, finishedAt: finishedAt)
+        await store.releaseExport(id)
+        for folder in [item, recovery] {
+            let birth = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: folder.path)[.creationDate] as? Date)
+            XCTAssertEqual(birth.timeIntervalSince1970, finishedAt.timeIntervalSince1970, accuracy: 1)
+        }
+        let before = finishedAt.addingTimeInterval(DeliveryText.retention - 5)
+        _ = await store.prune(now: before)
+        _ = await exports.removeStale(now: before)
+        XCTAssertTrue(exists(item))
+        XCTAssertTrue(exists(recovery))
+        let after = finishedAt.addingTimeInterval(DeliveryText.retention + 5)
+        _ = await store.prune(now: after)
+        _ = await exports.removeStale(now: after)
+        XCTAssertFalse(exists(item))
+        XCTAssertFalse(exists(recovery))
+    }
+
     /// Review kept a failed capture open for 25 hours, then the outbox came back and the capture
     /// was sent to a terminal agent. The retry must not give MCP clients another 24 hours.
     @MainActor
@@ -248,7 +271,8 @@ final class StorageTests: XCTestCase {
         XCTAssertEqual(held, .held, "Review is showing the recovery copy")
         let project = try folder("project")
         _ = try await store.create(late, imageData: late.imageData, destination: .clipboard, project: nil, shellPath: "/bin/zsh")
-        let item = try await store.route(late, destination: .claudeCode, project: project, shellPath: "/bin/zsh")
+        _ = try await store.route(late, destination: .claudeCode, project: project, shellPath: "/bin/zsh")
+        let item = store.folder(for: id)
 
         let manifest = try OutboxManifest.decoder().decode(OutboxManifest.self,
             from: Data(contentsOf: item.appendingPathComponent("manifest.json")))

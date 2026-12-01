@@ -378,7 +378,18 @@ final class ReviewAndClearTests: XCTestCase {
             _ = try await capture.send(to: .clipboard, project: nil)
             XCTFail("Publishing into an unreadable item must fail")
         } catch {}
+        do {
+            try await capture.discard()
+            XCTFail("Keep the recovery copy when the outbox item cannot be unpublished")
+        } catch {
+            XCTAssertFalse(capture.isDiscarded)
+        }
         XCTAssertTrue(exists(capture.approval.folder.appendingPathComponent("message-for-agent.md")))
+        XCTAssertEqual(chmod(item.path, 0o700), 0)
+        try await capture.discard()
+        try await capture.finishDiscard()
+        XCTAssertFalse(exists(capture.approval.folder))
+        XCTAssertFalse(exists(item))
         previews.shown.first?.cancel()
     }
 
@@ -494,6 +505,180 @@ final class ReviewAndClearTests: XCTestCase {
         await capture.release()
     }
 
+
+    @MainActor
+    func testSendPublishesAReadablePartialItemFromRecovery() async throws {
+        let store = OutboxStore(root: root), exports = ExportStore(temporary: scratch)
+        let id = UUID()
+        let item = try await store.prepare(id)
+        await store.releaseExport(id) // Finish wrote no manifest.
+        let finishedAt = Date().addingTimeInterval(-7200)
+        let capture = try await recoveryCopy(id, store: store, exports: exports, finishedAt: finishedAt)
+        let manifest = item.appendingPathComponent("manifest.json")
+        let held = await capture.hold()
+        XCTAssertEqual(held, .held)
+        XCTAssertFalse(exists(manifest))
+        _ = try await capture.send(to: .clipboard, project: nil)
+        let saved = try OutboxManifest.decoder().decode(OutboxManifest.self, from: Data(contentsOf: manifest))
+        XCTAssertEqual(saved.id, id)
+        XCTAssertEqual(saved.createdAt.timeIntervalSince1970, finishedAt.timeIntervalSince1970, accuracy: 1)
+        XCTAssertEqual(try Data(contentsOf: item.appendingPathComponent("frame-1.png")), Data("synthetic".utf8))
+        let birth = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: item.path)[.creationDate] as? Date)
+        XCTAssertEqual(birth.timeIntervalSince1970, finishedAt.timeIntervalSince1970, accuracy: 1)
+        await capture.release()
+    }
+
+    @MainActor
+    func testSendProtectsAPublishedItemThatBecameReadableDuringRecoveryReview() async throws {
+        let store = OutboxStore(root: root), exports = ExportStore(temporary: scratch)
+        let capture = try await recoveryCopy(store: store, exports: exports)
+        _ = try await store.create(capture.approval, imageData: capture.approval.imageData, destination: .clipboard,
+                                   project: nil, shellPath: "/bin/zsh")
+        let item = store.folder(for: capture.approval.id)
+        XCTAssertEqual(chmod(item.path, 0), 0)
+        defer { chmod(item.path, 0o700) }
+        let held = await capture.hold()
+        XCTAssertEqual(held, .held)
+        XCTAssertEqual(chmod(item.path, 0o700), 0)
+        _ = try await capture.send(to: .clipboard, project: nil)
+        let peer = OutboxStore(root: root)
+        let left = await peer.prune(clearAll: true)
+        XCTAssertEqual(left.busy, [capture.approval.id])
+        XCTAssertTrue(exists(item))
+        await capture.release()
+        let cleared = await peer.prune(clearAll: true)
+        XCTAssertTrue(cleared.isEmpty)
+        XCTAssertFalse(exists(item))
+    }
+
+    @MainActor
+    func testClearRemovesRecoveryWhenOutboxIsARegularFile() async throws {
+        let store = OutboxStore(root: root), exports = ExportStore(temporary: scratch)
+        try FileManager.default.createDirectory(at: root.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let marker = Data("ordinary file".utf8)
+        try marker.write(to: root)
+        let capture = try await recoveryCopy(store: store, exports: exports)
+        let (delegate, result, _) = delegate(outbox: store, exports: exports)
+        delegate.finishedCapture = capture
+        await delegate.clearSentCaptures()?.value
+        XCTAssertEqual(result.title, "Cleared recent captures")
+        XCTAssertFalse(exists(capture.approval.folder))
+        XCTAssertEqual(try Data(contentsOf: root), marker)
+    }
+
+    @MainActor
+    func testFailedOutboxDiscardRemainsClearableAfterTheFileIsUnlocked() async throws {
+        let store = OutboxStore(root: root)
+        let capture = try await published(in: store, exports: ExportStore(temporary: scratch))
+        let held = await capture.hold()
+        XCTAssertEqual(held, .held)
+        try await capture.discard()
+        let staged = root.appendingPathComponent(".discarded-" + capture.approval.id.uuidString)
+        let file = staged.appendingPathComponent("message-for-agent.md")
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: file.path)
+        defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: file.path) }
+        do { try await capture.finishDiscard(); XCTFail("Expected removal of the locked file to fail") } catch {}
+        await capture.release()
+        let clearable = await store.hasClearableCaptures()
+        XCTAssertTrue(clearable)
+        let failed = await store.prune(clearAll: true)
+        XCTAssertTrue(failed.failed)
+        XCTAssertTrue(exists(file))
+        try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: file.path)
+        let retried = await store.prune(clearAll: true)
+        XCTAssertTrue(retried.isEmpty)
+        XCTAssertFalse(exists(staged))
+    }
+
+    @MainActor
+    func testDiscardReceiptBlocksClearUntilRemovalAndOffersRetryOnFailure() async throws {
+        let store = OutboxStore(root: root), exports = ExportStore(temporary: scratch)
+        let capture = try await published(in: store, exports: exports)
+        let (delegate, result, previews) = delegate(outbox: store, exports: exports)
+        delegate.finishedCapture = capture
+        await delegate.review(capture)?.value
+        let review = try XCTUnwrap(previews.shown.first)
+        let name = "message-for-agent.md"
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: capture.approval.folder.appendingPathComponent(name).path)
+        let staged = root.appendingPathComponent(".discarded-" + capture.approval.id.uuidString)
+        let file = staged.appendingPathComponent(name)
+        defer {
+            for url in [file, capture.approval.folder.appendingPathComponent(name)] where exists(url) {
+                try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: url.path)
+            }
+        }
+        try await capture.discard()
+        review.events.finished()
+        review.events.discarded()
+        XCTAssertEqual(result.title, "Removing capture…")
+        XCTAssertNil(delegate.clearSentCaptures())
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while result.title == "Removing capture…", ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(result.title, "Couldn’t remove capture. Retry in Settings → Clear.")
+        XCTAssertTrue(exists(file))
+        try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: file.path)
+        let retry = try XCTUnwrap(delegate.clearSentCaptures())
+        await retry.value
+        XCTAssertEqual(result.title, "Cleared recent captures")
+        XCTAssertFalse(exists(file))
+    }
+
+    @MainActor
+    func testRecoveryDiscardReportsPhysicalFailureAndClearCanRetry() async throws {
+        let store = OutboxStore(root: root), exports = ExportStore(temporary: scratch)
+        let capture = try await recoveryCopy(store: store, exports: exports)
+        let held = await capture.hold()
+        XCTAssertEqual(held, .held)
+        try await capture.discard()
+        let staged = scratch.appendingPathComponent(".discarded-" + capture.approval.folder.lastPathComponent)
+        let file = staged.appendingPathComponent("message-for-agent.md")
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: file.path)
+        defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: file.path) }
+        do { try await capture.finishDiscard(); XCTFail("Discard must report the surviving message") } catch {}
+        await capture.release()
+        let failed = await exports.removeStale(clearAll: true)
+        XCTAssertTrue(failed.failed)
+        XCTAssertTrue(exists(file))
+        try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: file.path)
+        let retried = await exports.removeStale(clearAll: true)
+        XCTAssertTrue(retried.isEmpty)
+        XCTAssertFalse(exists(staged))
+    }
+
+    @MainActor
+    func testEachTerminalHandoffKeepsItsApprovedAgentAndProject() async throws {
+        let store = OutboxStore(root: root)
+        let lookup = RecordingApps(handler: scratch.appendingPathComponent("Absent.app"))
+        var accepted: [URL] = []
+        let capture = try await published(in: store, exports: ExportStore(temporary: scratch), apps: lookup) { script, _ in
+            accepted.append(script)
+        }
+        let first = scratch.appendingPathComponent("first project"), second = scratch.appendingPathComponent("second project")
+        for (destination, project) in [(Destination.claudeCode, first), (.codexCLI, second)] {
+            try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
+            let held = await capture.hold()
+            XCTAssertEqual(held, .held)
+            _ = try await capture.send(to: destination, project: project)
+            await capture.release()
+        }
+        XCTAssertEqual(accepted.count, 2)
+        let firstURL = try XCTUnwrap(accepted.first), secondURL = try XCTUnwrap(accepted.last)
+        XCTAssertNotEqual(firstURL, secondURL)
+        let message = capture.approval.folder.appendingPathComponent("message-for-agent.md")
+        // Both terminals wait until after the second Send before reading. Either one can go first.
+        let handoffs = [(firstURL, Destination.claudeCode, first), (secondURL, .codexCLI, second)]
+        for order in [handoffs, Array(handoffs.reversed())] {
+            for (url, destination, project) in order {
+                let expected = DeliveryText.script(destination: destination, projectPath: project.path, imagePaths: [],
+                                                   messagePath: message.path, shellPath: "/bin/zsh")
+                XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), expected)
+            }
+        }
+    }
+
     // MARK: Send hands off after an off-main lookup
 
     /// Review's send resolves the terminal off the main thread, then hands the script to it.
@@ -512,7 +697,10 @@ final class ReviewAndClearTests: XCTestCase {
         try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
         _ = try await capture.send(to: .claudeCode, project: project)
         XCTAssertEqual(lookup.reads, [false], "Info.plist is read off the main thread")
-        XCTAssertEqual(handoffs.opened.map(\.0), [capture.approval.folder.appendingPathComponent("send.command")])
+        let script = try XCTUnwrap(handoffs.opened.first?.0)
+        XCTAssertEqual(script.deletingLastPathComponent().path, capture.approval.folder.path)
+        XCTAssertEqual(script.pathExtension, "command")
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: script.path))
         XCTAssertEqual(handoffs.opened.map(\.1), [ghostty])
         _ = try await capture.send(to: .claudeCode, project: project)
         XCTAssertEqual(lookup.reads, [false, false], "Fresh on each send")

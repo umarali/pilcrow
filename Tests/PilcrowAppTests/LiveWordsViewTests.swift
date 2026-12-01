@@ -1,5 +1,5 @@
 import AppKit
-import PilcrowCore
+@testable import PilcrowCore
 @testable import PilcrowApp
 import XCTest
 
@@ -33,10 +33,52 @@ final class LiveWordsViewTests: XCTestCase {
         })
     }
 
+    /// Change only the newest word's opacity and measure its ink in the actual offscreen view.
+    /// An overflowing caption should retain as much of it as when that word is shown alone.
+    @MainActor
+    func testNewestWordStaysVisibleInOverflowingCaptionsInEitherDirection() throws {
+        for (older, newest) in [
+            (Array(repeating: "הכפתור", count: 12), "כאן"),
+            (Array(repeating: "button", count: 12), "here"),
+            (["left"] + Array(repeating: "הכפתור", count: 5), "כאן"),
+            (["ימין"] + Array(repeating: "button", count: 5), "here"),
+            (Array(repeating: "button", count: 12), "כאן"),
+            (Array(repeating: "הכפתור", count: 12), "here")
+        ] {
+            let solo = try finalityDifference(older: [], newest: newest)
+            let crowded = try finalityDifference(older: older, newest: newest)
+            XCTAssertGreaterThan(solo, 1)
+            XCTAssertGreaterThan(crowded, 0.85 * solo, "\(older) + \(newest)")
+        }
+    }
+
+    @MainActor
+    private func finalityDifference(older: [String], newest: String) throws -> CGFloat {
+        let words = older.map { LiveWords.Word(text: $0, isFinal: true) }
+        let final = try render(.live(words + [.init(text: newest, isFinal: true)]))
+        let draft = try render(.live(words + [.init(text: newest, isFinal: false)]))
+        var difference: CGFloat = 0
+        // Only the text band can change. Use luminance differences rather than matching
+        // individual pixels, since the solo and crowded lines can start at fractional positions.
+        for y in 12..<40 {
+            for x in 20..<440 {
+                let a = try XCTUnwrap(final.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                let b = try XCTUnwrap(draft.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                difference += abs(a.redComponent - b.redComponent)
+            }
+        }
+        return difference
+    }
+
     @MainActor
     private func render(marks: [MarkID], words: String = "") throws -> NSBitmapImageRep {
+        try render(.landed(.init(marks: marks, words: words)))
+    }
+
+    @MainActor
+    private func render(_ content: LiveWords.Content) throws -> NSBitmapImageRep {
         let view = LiveWordsView(colour: .amber)
-        let width = view.setContent(.landed(.init(marks: marks, words: words)))
+        let width = view.setContent(content)
         XCTAssertLessThanOrEqual(width, LiveWordsView.maxWidth)
         // Keep the right corner in the same place for each render so the strips can be compared.
         view.setFrameSize(NSSize(width: LiveWordsView.maxWidth, height: LiveWordsView.height))

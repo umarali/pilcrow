@@ -90,6 +90,70 @@ final class VoicePreparationTests: XCTestCase {
         hung.finishLate()
     }
 
+    /// Reaching recovery or Stop during preparation must never launch a second, uncounted shutdown.
+    func testLaterSegmentTimeoutAndStopLeaveNoUntrackedShutdown() async throws {
+        for stopping in [false, true] {
+            let segment = FakeAnalyzer(hangsOn: .prepare, shutdown: .failsPrepareAndStallsDuplicate)
+            let conversion = try syntheticConversion(for: segment.format)
+            let narration = VoiceNarration(sessionStart: 0, changed: { _, _ in })
+            let abandoned = VoiceNarration.AbandonedPreparations(limit: 1)
+            let analysis = Task {
+                await narration.runSegment(segment, needsPreparation: true, conversion: conversion,
+                                           format: segment.format, timing: .init(sessionStart: 0, audioStart: 0),
+                                           within: stopping ? .seconds(60) : .milliseconds(50), abandoned: abandoned)
+            }
+            if stopping {
+                let deadline = ContinuousClock.now + .seconds(2)
+                while !segment.isHanging, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+                XCTAssertTrue(segment.isHanging)
+                // This task stands in for the outer analysis task cancelled by Stop.
+                analysis.cancel()
+                narration.stop()
+            }
+            let outcome = await analysis.value
+            XCTAssertEqual(outcome, .failed(.analyzer))
+            let deadline = ContinuousClock.now + .seconds(2)
+            while (!segment.prepareReturned || abandoned.outstanding != 0), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertTrue(segment.prepareReturned)
+            XCTAssertEqual(abandoned.outstanding, 0)
+            XCTAssertEqual(segment.cancellations, 1)
+            XCTAssertFalse(segment.isShuttingDown, "No shutdown may hang outside the ledger")
+            XCTAssertEqual(segment.runs, 0, "An unprepared segment cannot enter analysis")
+            segment.finishShutdown()
+        }
+    }
+
+    func testStopStillShutsDownASegmentWhichStartedAnalysis() async throws {
+        let segment = FakeAnalyzer()
+        segment.suspendAnalysis = true
+        let conversion = try syntheticConversion(for: segment.format)
+        let narration = VoiceNarration(sessionStart: 0, changed: { _, _ in })
+        let shutdown = expectation(description: "analyzer shutdown")
+        segment.cancelled = { shutdown.fulfill() }
+        let analysis = Task {
+            await narration.runSegment(segment, needsPreparation: true, conversion: conversion,
+                                       format: segment.format, timing: .init(sessionStart: 0, audioStart: 0))
+        }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while segment.runs == 0, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(segment.runs, 1)
+        analysis.cancel()
+        narration.stop()
+        let outcome = await analysis.value
+        XCTAssertEqual(outcome, .failed(.analyzer))
+        await fulfillment(of: [shutdown], timeout: 2)
+        XCTAssertEqual(segment.cancellations, 1)
+    }
+
+    private func syntheticConversion(for format: AVAudioFormat) throws -> VoiceAudio.Conversion {
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16))
+        let packet = VoiceAudio.Packet(buffer: buffer, route: 1, sequence: 0, hostSeconds: 0,
+                                       sampleTime: 0, routeLatency: .init(initialState: 0))
+        return try VoiceAudio.Conversion(audio: VoiceAudio(), first: packet, destination: format, anchor: 0, ended: {})
+    }
+
     func testPreparedAnalyzerKeepsItsFormat() async throws {
         let analyzer = FakeAnalyzer()
         let format = try await VoiceNarration.prepare(analyzer, within: .milliseconds(50), abandoned: .init(limit: 2))
@@ -236,7 +300,7 @@ final class VoicePreparationTests: XCTestCase {
 
 /// Stands in for Speech, which can hang while preparing and ignores cancellation.
 @MainActor
-private final class FakeAnalyzer: AnalyzerPreparation {
+private final class FakeAnalyzer: NarrationSegment {
     enum Step { case format, prepare }
     /// What asking the analyzer to shut down does.
     enum Shutdown {
@@ -246,6 +310,25 @@ private final class FakeAnalyzer: AnalyzerPreparation {
         case endsHang
         /// Makes the hung preparation throw, then never returns itself.
         case failsPrepareThenHangs
+        case failsPrepareAndStallsDuplicate
+    }
+
+    private(set) var runs = 0
+    private(set) var outcome: VoiceSegment.Outcome?
+
+    var suspendAnalysis = false
+    private var analysisWaiter: CheckedContinuation<Void, Never>?
+
+    func abort() {
+        if outcome == nil { outcome = .failed(.analyzer) }
+        analysisWaiter?.resume()
+        analysisWaiter = nil
+    }
+    func abortForBacklog() { if outcome == nil { outcome = .failed(.backlog) } }
+    func run(_ conversion: VoiceAudio.Conversion, timing: VoiceTiming) async -> VoiceSegment.Outcome {
+        runs += 1
+        if suspendAnalysis && outcome == nil { await withCheckedContinuation { analysisWaiter = $0 } }
+        return outcome ?? .finished
     }
 
     let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
@@ -294,6 +377,13 @@ private final class FakeAnalyzer: AnalyzerPreparation {
             break
         case .endsHang:
             finishLate()
+        case .failsPrepareAndStallsDuplicate:
+            if cancellations == 1 {
+                prepareFailure = CancellationError()
+                finishLate()
+            } else {
+                await withCheckedContinuation { shutdownHung = $0 }
+            }
         case .failsPrepareThenHangs:
             prepareFailure = CancellationError()
             finishLate()

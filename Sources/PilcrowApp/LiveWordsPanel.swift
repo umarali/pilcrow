@@ -104,7 +104,8 @@ final class LiveWordsView: NSView {
     private var content: LiveWords.Content?
     private var line: CTLine?
     private var lineWidth: CGFloat = 0
-    private var fadeLeading = false
+    private enum FadeEdge { case left, right }
+    private var fadeEdge: FadeEdge?
     private var badges: [(mark: MarkID, frame: CGRect)] = []
     private var overflow: (line: CTLine, x: CGFloat)?
     private var badgesWidth: CGFloat = 0
@@ -136,17 +137,25 @@ final class LiveWordsView: NSView {
                     if measured >= Self.maxLineWidth + 24 { break }
                 }
                 let full = CTLineCreateWithAttributedString(text)
-                line = full
                 let width = Self.width(full)
                 lineWidth = min(Self.maxLineWidth, ceil(width))
-                fadeLeading = width > Self.maxLineWidth
+                if width > Self.maxLineWidth {
+                    // Truncate the logical start. In mixed text the newest word can be in the
+                    // middle of the original visual line, so clipping either edge can lose it.
+                    let empty = CTLineCreateWithAttributedString(Self.text(""))
+                    line = CTLineCreateTruncatedLine(full, Double(lineWidth), .start, empty)
+                    fadeEdge = line.flatMap(Self.leadingEdge)
+                } else {
+                    line = full
+                    fadeEdge = nil
+                }
             case .landed(let landing):
                 setBadges(landing.marks)
                 let full = CTLineCreateWithAttributedString(Self.text(landing.words))
                 lineWidth = min(Self.maxLineWidth - badgesWidth, ceil(Self.width(full)))
                 let ellipsis = CTLineCreateWithAttributedString(Self.text("…"))
                 line = Self.width(full) <= lineWidth ? full : CTLineCreateTruncatedLine(full, Double(lineWidth), .end, ellipsis) ?? ellipsis
-                fadeLeading = false
+                fadeEdge = nil
             }
             needsDisplay = true
         }
@@ -166,19 +175,35 @@ final class LiveWordsView: NSView {
         let textRect = CGRect(x: Self.padding + badgesWidth, y: 0, width: lineWidth, height: bounds.height)
         context.saveGState()
         context.clip(to: textRect)
-        if fadeLeading { context.beginTransparencyLayer(auxiliaryInfo: nil) }
-        draw(line, at: fadeLeading ? textRect.maxX - Self.width(line) : textRect.minX, in: context)
-        if fadeLeading {
-            let fade = CGRect(x: textRect.minX, y: 0, width: 24, height: textRect.height)
+        if fadeEdge != nil { context.beginTransparencyLayer(auxiliaryInfo: nil) }
+        let lineX = fadeEdge == .left ? textRect.maxX - Self.width(line) : textRect.minX
+        draw(line, at: lineX, in: context)
+        if let fadeEdge {
+            let edge = fadeEdge == .left ? lineX : lineX + Self.width(line)
+            let inside = edge + (fadeEdge == .left ? 24 : -24)
+            let fade = CGRect(x: min(edge, inside), y: 0, width: 24, height: textRect.height)
             context.saveGState()
             context.clip(to: fade)
             context.setBlendMode(.destinationIn)
-            context.drawLinearGradient(Self.leadingFade, start: CGPoint(x: fade.minX, y: 0),
-                                       end: CGPoint(x: fade.maxX, y: 0), options: [])
+            context.drawLinearGradient(Self.leadingFade, start: CGPoint(x: edge, y: 0),
+                                       end: CGPoint(x: inside, y: 0), options: [])
             context.restoreGState()
             context.endTransparencyLayer()
         }
         context.restoreGState()
+    }
+
+    /// Core Text returns runs in visual order. Fade only when the logical start of the
+    /// remaining text is at a visual edge. A mixed-direction line can put it inside.
+    private static func leadingEdge(_ line: CTLine) -> FadeEdge? {
+        let runs = CTLineGetGlyphRuns(line) as! [CTRun]
+        guard let first = runs.indices.min(by: {
+            CTRunGetStringRange(runs[$0]).location < CTRunGetStringRange(runs[$1]).location
+        }) else { return nil }
+        if CTRunGetStatus(runs[first]).contains(.rightToLeft) {
+            return first == runs.indices.last ? .right : nil
+        }
+        return first == runs.startIndex ? .left : nil
     }
 
     private func setBadges(_ marks: [MarkID]) {

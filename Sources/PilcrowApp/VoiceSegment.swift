@@ -5,7 +5,7 @@ import Speech
 /// One contiguous audio timeline and its recognizer results.
 @MainActor
 final class VoiceSegment {
-    enum Outcome {
+    enum Outcome: Equatable {
         case finished
         case drainTimedOut
         case failed(VoiceFailure)
@@ -95,9 +95,8 @@ final class VoiceSegment {
     private var results: Task<Void, Never>?
     private var deadline: Task<Void, Never>?
     private var waiter: CheckedContinuation<Outcome, Never>?
-    private var outcome: Outcome?
+    private(set) var outcome: Outcome?
     private var drain = Drain()
-    private var prepared = false
     private(set) var exhaustedInput = false
     private var transcript = Transcript()
     private var timing: VoiceTiming?
@@ -119,16 +118,14 @@ final class VoiceSegment {
 
     func prepare(in format: AVAudioFormat) async throws {
         try await analyzer.prepareToAnalyze(in: format)
-        prepared = true
     }
 
-    func run(_ conversion: VoiceAudio.Conversion, format: AVAudioFormat, timing: VoiceTiming) async -> Outcome {
+    func run(_ conversion: VoiceAudio.Conversion, timing: VoiceTiming) async -> Outcome {
         if let outcome { return outcome }
         self.timing = timing
         let analyzer = self.analyzer
         analysis = Task { [weak self] in
             do {
-                if self?.prepared == false { try await self?.prepare(in: format) }
                 try Task.checkCancellation()
                 let inputs = AsyncThrowingStream<AnalyzerInput, Error>(unfolding: { try await conversion.next() })
                 voiceLog.notice("Analyzer started")

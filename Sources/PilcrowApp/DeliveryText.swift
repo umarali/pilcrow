@@ -108,7 +108,7 @@ struct ApprovalExport: Sendable {
     let hudAnchor: CGRect
     /// Uptime when Finish was pressed, before voice drain or capture wait.
     let finishStartedAt: TimeInterval
-    /// When Finish produced this capture. A later publication or send keeps it, so a retry
+    /// When the session received the Finish action. A later publication or send keeps it, so a retry
     /// never gives MCP or the outbox a fresh 24 hours.
     let finishedAt: Date
 
@@ -136,7 +136,7 @@ struct AppBundle: Equatable {
     let version: String?
 }
 
-/// A Review send opens `send.command` with the app the person opens `.command` files with,
+/// A Review send opens its own command file with the app the person opens `.command` files with,
 /// if that app is a terminal known to run them. Anything else, such as an editor, gets Terminal.
 enum SendTerminal {
     static let terminal = "com.apple.Terminal"
