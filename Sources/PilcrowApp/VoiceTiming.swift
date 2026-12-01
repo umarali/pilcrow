@@ -44,6 +44,11 @@ struct VoiceTiming {
                 of: #"[\p{scx=Hira}\p{scx=Kana}\p{scx=Hang}]"#, options: .regularExpression) != nil)
     }
 
+    /// A dash or `&` on its own sits between words, so it stays a word of its own.
+    private static func standsAlone(_ text: String) -> Bool {
+        text.unicodeScalars.allSatisfy { $0 == "&" || $0.properties.generalCategory == .dashPunctuation }
+    }
+
     private static func followsWord(_ character: Character, timed: Bool) -> Bool {
         character.unicodeScalars.allSatisfy { scalar in
             switch scalar.properties.generalCategory {
@@ -64,7 +69,7 @@ struct VoiceTiming {
         var openQuotes: Set<Character> = []
         func append(_ token: Token) {
             guard !token.text.isEmpty else { return }
-            if token.text.allSatisfy(\.isPunctuation) {
+            if token.text.allSatisfy(\.isPunctuation), !Self.standsAlone(token.text) {
                 let timed = token.parts.contains { runs[$0.run].range != nil }
                 let attaches: Bool
                 if token.text.count == 1, let quote = token.text.first, straightQuotes.contains(quote) {
@@ -79,7 +84,10 @@ struct VoiceTiming {
                     prefix.append(token)
                 }
             } else {
-                if let first = token.text.first, straightQuotes.contains(first) { openQuotes.insert(first) }
+                // A leading straight apostrophe is usually an elision such as 'tis or '90s, so a lone quote
+                // mark after it opens a quote of its own. Fix-line cleanup pairs it with a closing apostrophe
+                // attached to a later word, as in 'um wait'; attached quotes stay with their words either way.
+                if token.text.first == "\"" { openQuotes.insert("\"") }
                 if let last = token.text.last, straightQuotes.contains(last) { openQuotes.remove(last) }
                 prefix.append(token)
                 words.append(prefix)

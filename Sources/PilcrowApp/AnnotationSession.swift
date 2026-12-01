@@ -25,6 +25,9 @@ final class AnnotationSession {
 
     private var panels: [CGDirectDisplayID: CanvasPanel] = [:]
     private var toolbar: Toolbar?
+    private var liveWords = LiveWords()
+    private var liveWordsPanel: LiveWordsPanel?
+    private var liveWordsAttribution: Task<Void, Never>?
     private var narration: VoiceNarration?
     private var mouseMonitor: Any?
     private var inputTimer: Timer?
@@ -39,12 +42,12 @@ final class AnnotationSession {
     private var activeStroke: (id: MarkID, frame: Frame)?
     private var arming = ShiftArming()
     private var buttonWasUp = false
+    private var foreignLeftPress = false
     private var lastStrokeEnd: TimeInterval?
     private var needsNewPass = false
     private var pass = 1
     private var hint = SessionHint(previousCount: 3)
     private var ended = false
-    private var finishStartedAt: TimeInterval = 0
     private var hudAnchor = CGRect.zero
     private let outbox: OutboxStore
     private let exports: ExportStore
@@ -81,15 +84,21 @@ final class AnnotationSession {
             panel.orderFrontRegardless()
         }
         toolbar = Toolbar(screen: screen, session: self)
+        // Create the panel before any mark can start enumerating windows for capture.
+        liveWordsPanel = LiveWordsPanel(colour: colour)
         installInputHandlers()
         toolbar?.orderFrontRegardless()
         stateLog.notice("Session opened")
         let narration = VoiceNarration(sessionStart: t0) { [weak self] words, languageCode in
-            self?.core.setTranscript(words: words, languageCode: languageCode)
+            guard let self else { return }
+            if self.core.words != words || self.core.transcriptLanguageCode != languageCode {
+                self.liveWords.transcriptDidChange()
+            }
+            self.core.setTranscript(words: words, languageCode: languageCode)
         }
         self.narration = narration
         narration.start()
-        updateVoiceFeedback()
+        updateVoiceFeedback(pointer: pointer, now: ProcessInfo.processInfo.systemUptime)
         return true
     }
 
@@ -107,22 +116,22 @@ final class AnnotationSession {
             stateLog.notice("Session shortcuts unavailable: \(unavailable.map { self.hotKeys.label(for: $0) }.joined(separator: ", "), privacy: .public)")
         }
         toolbar?.showUnavailableShortcuts(unavailable.map { self.hotKeys.label(for: $0) })
+        // The canvas is still click-through, so a press already in progress
+        // belongs outside the session.
+        foreignLeftPress = NSEvent.pressedMouseButtons & 1 != 0
         mouseMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
+            matching: [.leftMouseDown, .leftMouseUp, .rightMouseDown, .otherMouseDown, .scrollWheel]
         ) { [weak self] event in
             MainActor.assumeIsolated {
-                guard let self, !self.ended, self.activeStroke == nil else { return }
-                if event.type == .leftMouseDown, Self.isDrawingShift(event.modifierFlags) {
-                    let point = NSEvent.mouseLocation
-                    guard !(self.toolbar.map { NSMouseInRect(point, $0.frame, false) } ?? false),
-                          let display = self.panels.first(where: { NSMouseInRect(point, $0.value.frame, false) })?.key else { return }
-                    // Click-through panels cannot receive an early Shift-click. The existing
-                    // permission-free mouse monitor starts that pin without waiting for a tick.
-                    self.arming.update(shiftHeld: true, now: event.timestamp, mouseDown: true)
-                    self.begin(on: display, at: point, timestamp: event.timestamp)
+                guard let self, !self.ended else { return }
+                // Only a mouse-down delivered to the canvas can start a stroke.
+                if event.type == .leftMouseDown { self.foreignLeftPress = true }
+                if event.type == .leftMouseUp {
+                    self.foreignLeftPress = false
                     return
                 }
-                guard let lastStrokeEnd = self.lastStrokeEnd, event.timestamp - self.t0 >= lastStrokeEnd else { return }
+                guard self.activeStroke == nil, let lastStrokeEnd = self.lastStrokeEnd,
+                      event.timestamp - self.t0 >= lastStrokeEnd else { return }
                 self.needsNewPass = true
             }
         }
@@ -134,8 +143,9 @@ final class AnnotationSession {
     }
 
     private func updateInput() {
+        let buttonIsUp = NSEvent.pressedMouseButtons & 1 == 0
+        if buttonIsUp { foreignLeftPress = false }
         if activeStroke != nil {
-            let buttonIsUp = NSEvent.pressedMouseButtons & 1 == 0
             if buttonIsUp && buttonWasUp {
                 completeStroke(at: ProcessInfo.processInfo.systemUptime)
                 stateLog.notice("Stroke ended after mouse release without mouse-up")
@@ -144,13 +154,14 @@ final class AnnotationSession {
             }
         }
         let pointer = NSEvent.mouseLocation
+        let now = ProcessInfo.processInfo.systemUptime
         let aboveToolbar = toolbar.map { NSMouseInRect(pointer, $0.frame, false) } ?? false
         let shiftHeld = Self.isDrawingShift(NSEvent.modifierFlags)
-        let armed = arming.update(shiftHeld: shiftHeld, now: ProcessInfo.processInfo.systemUptime)
+        let armed = arming.update(shiftHeld: shiftHeld, now: now)
         let targets = PointerTargets(
             activeStroke: activeStroke?.frame.displayID,
             underPointer: panels.first { NSMouseInRect(pointer, $0.value.frame, false) }?.key,
-            aboveToolbar: aboveToolbar, shiftHeld: shiftHeld, armed: armed)
+            aboveToolbar: aboveToolbar, shiftHeld: shiftHeld, armed: armed, foreignLeftPress: foreignLeftPress)
         let armedDisplay = targets.ring
 
         for (display, panel) in panels {
@@ -160,7 +171,7 @@ final class AnnotationSession {
             let local = NSPoint(x: pointer.x - panel.frame.minX, y: pointer.y - panel.frame.minY)
             let visible = (panel.screen?.visibleFrame ?? panel.frame)
                 .offsetBy(dx: -panel.frame.minX, dy: -panel.frame.minY)
-            (panel.contentView as? Canvas)?.updatePointer(local, ring: underPointer && armed,
+            (panel.contentView as? Canvas)?.updatePointer(local, ring: display == armedDisplay && underPointer && armed,
                                                         hint: underPointer && hint.showsHint, visible: visible)
         }
         if armedDisplay != nil {
@@ -170,12 +181,34 @@ final class AnnotationSession {
             restoreCursor()
         }
         toolbar?.updateVisibleFrame()
-        updateVoiceFeedback()
+        updateVoiceFeedback(pointer: pointer, now: now)
     }
 
-    private func updateVoiceFeedback() {
-        guard let narration else { return }
-        toolbar?.updateVoice(narration.feedback, level: narration.level)
+    private func updateVoiceFeedback(pointer: NSPoint, now: TimeInterval) {
+        guard let narration, let toolbar else { return }
+        let feedback = narration.feedback
+        toolbar.updateVoice(feedback, level: narration.level)
+        guard let liveWordsPanel else { return }
+        let pill = toolbar.frame
+        let presentation = liveWords.update(session: core, listening: feedback == .listening, at: now,
+                                            isPointerOver: liveWordsPanel.contains(pointer, beside: pill))
+        liveWordsPanel.update(presentation, beside: pill)
+
+        guard liveWordsAttribution == nil,
+              let request = liveWords.takeAttributionRequest(session: core, drawing: activeStroke != nil, at: now) else { return }
+        liveWordsAttribution = Task { [weak self] in
+            let result = await Task.detached(priority: .utility) { request.resolve() }.value
+            guard let self, !Task.isCancelled else { return }
+            self.liveWordsAttribution = nil
+            self.liveWords.acceptAttribution(result)
+        }
+    }
+
+    private func closeLiveWords() {
+        liveWordsPanel?.hide(immediately: true)
+        liveWordsPanel = nil
+        liveWordsAttribution?.cancel()
+        liveWordsAttribution = nil
     }
 
     private func restoreCursor() {
@@ -213,12 +246,13 @@ final class AnnotationSession {
                 return
             }
             let capturePass = needsNewPass ? pass + 1 : pass
-            pendingCaptures[frame.id] = CaptureTask(frame: frame, scale: geometry.scale) { [weak self] result in
+            pendingCaptures[frame.id] = CaptureTask(frame: frame, scale: geometry.scale, caption: liveWordsPanel) { [weak self] result in
                 self?.receiveCapture(result, for: frame.id, display: display, pass: capturePass)
             }
         }
         do {
             let mark = try core.beginStroke(at: timestamp - t0, frame: frame.id, firstPoint: firstPoint)
+            liveWords.penDown()
             if needsNewPass {
                 pass += 1
                 needsNewPass = false
@@ -228,6 +262,7 @@ final class AnnotationSession {
                 currentFrameIDs[display] = frame.id
             }
             activeStroke = (mark, frame)
+            arming.update(shiftHeld: true, now: timestamp, mouseDown: true)
             hint.strokeStarted()
             updateInput()
             toolbar?.clearError()
@@ -261,6 +296,7 @@ final class AnnotationSession {
         guard let activeStroke else { return }
         let time = uptime - t0
         core.endStroke(id: activeStroke.id, at: time)
+        liveWords.marksDidChange()
         self.activeStroke = nil
         buttonWasUp = false
         lastStrokeEnd = time
@@ -276,6 +312,7 @@ final class AnnotationSession {
     func undo() {
         guard !ended, activeStroke == nil else { return }
         core.undoLatestMark(in: Set(currentFrameIDs.values))
+        liveWords.marksWereUndone(remaining: Set(core.liveMarks.map(\.id)))
         refresh()
     }
 
@@ -355,12 +392,17 @@ final class AnnotationSession {
         for panel in panels.values { panel.contentView?.needsDisplay = true }
     }
 
-    func stopVoice() { narration?.stop() }
+    func stopVoice() {
+        closeLiveWords()
+        narration?.stop()
+    }
 
     func finish(_ trigger: Trigger) {
         guard !ended else { return }
-        finishStartedAt = ProcessInfo.processInfo.systemUptime
+        let finishedAt = Date()
+        let finishStartedAt = ProcessInfo.processInfo.systemUptime
         ended = true
+        closeLiveWords()
         // Use the display under the pointer at Finish, including speech-only sessions.
         let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
             ?? toolbar?.screen ?? NSScreen.main
@@ -392,11 +434,11 @@ final class AnnotationSession {
                 completed(nil, "Nothing to send")
                 return
             }
-            await export(message)
+            await export(message, finishedAt: finishedAt, finishStartedAt: finishStartedAt)
         }
     }
 
-    private func export(_ message: OutgoingMessage) async {
+    private func export(_ message: OutgoingMessage, finishedAt: Date, finishStartedAt: TimeInterval) async {
         let timedOut = captureFailures.values.count { $0 == .timedOut }
         let invalid = captureFailures.values.count { $0 == .invalidCapture }
         let missing = message.failedImages.count
@@ -409,9 +451,9 @@ final class AnnotationSession {
         let id = UUID()
         let folder: URL
         do {
-            folder = try await outbox.prepare(id)
+            folder = try await outbox.prepare(id, finishedAt: finishedAt)
         } catch {
-            do { folder = try await exports.prepare() }
+            do { folder = try await exports.prepare(id, finishedAt: finishedAt) }
             catch {
                 stateLog.error("Could not prepare a recovery export folder")
                 // Text can still be copied even when no storage is writable.
@@ -419,7 +461,7 @@ final class AnnotationSession {
                 completed(ApprovalExport(id: id, folder: outbox.folder(for: id),
                     text: DeliveryText.approved(coreText: message.text, failedImages: message.attachments),
                     attachments: [], imageData: [], marks: [], spokenSummary: spoken,
-                    hudAnchor: hudAnchor, finishStartedAt: finishStartedAt), "Couldn’t save capture")
+                    hudAnchor: hudAnchor, finishStartedAt: finishStartedAt, finishedAt: finishedAt), "Couldn’t save capture")
                 return
             }
         }
@@ -438,8 +480,7 @@ final class AnnotationSession {
 
         let count = result.attachments.count
         await exports.keepOnly(folder)
-        var summary = count == 0 ? "Exported message" : "Exported \(count) " + (count == 1 ? "PNG" : "PNGs")
-        if count > 0, result.messageWritten { summary += " and message" }
+        let summary = count == 0 ? "Exported message" : "Exported \(count) " + (count == 1 ? "PNG" : "PNGs")
         stateLog.notice("\(summary, privacy: .public)\(notes, privacy: .public)")
         let missingFiles = message.attachments.filter { !result.attachments.contains($0) }
         let text = DeliveryText.approved(coreText: enriched.text, failedImages: missingFiles)
@@ -451,6 +492,7 @@ final class AnnotationSession {
         }
         completed(ApprovalExport(id: id, folder: folder, text: text, attachments: attachments,
             imageData: result.attachments.compactMap { result.imageData[$0] }, marks: marks,
-            spokenSummary: list.transcript, hudAnchor: hudAnchor, finishStartedAt: finishStartedAt), summary + notes)
+            spokenSummary: list.transcript, hudAnchor: hudAnchor, finishStartedAt: finishStartedAt,
+            finishedAt: finishedAt), summary + notes)
     }
 }

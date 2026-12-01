@@ -38,7 +38,8 @@ struct TranscriptCleanup {
             }
         }
         var quotes: [Character] = []
-        let quoted = words.map { Self.readQuotes(in: $0.text, open: &quotes) }
+        let openers = Self.openingApostrophes(in: words.map(\.text))
+        let quoted = zip(words, openers).map { Self.readQuotes(in: $0.text, opening: $1, open: &quotes) }
         self.quoted = quoted
         let removesFillers = languageCode?.lowercased() == "en"
         var atSentenceStart = true
@@ -89,7 +90,33 @@ struct TranscriptCleanup {
         return retained.map(\.text).joined(separator: " ")
     }
 
-    private static func readQuotes(in text: String, open: inout [Character]) -> Bool {
+    /// The offsets, per word, of leading straight apostrophes that open a quote. A straight
+    /// apostrophe that starts a word before a letter or digit ('tis, '90s) is an elision unless
+    /// a later apostrophe ends a word in the same sentence ('um', 'um wait'). Each closing
+    /// apostrophe pairs with the nearest unpaired one before it. A lone quote mark neither opens
+    /// nor closes such a pair: word splitting reads it as a separate quote and attaches it.
+    private static func openingApostrophes(in words: [String]) -> [Set<Int>] {
+        var openers = Array(repeating: Set<Int>(), count: words.count)
+        var candidates: [(word: Int, offset: Int)] = []
+        for (index, text) in words.enumerated() {
+            let characters = Array(text)
+            for (offset, character) in characters.enumerated() where character == "'" {
+                let previous = offset > 0 ? characters[offset - 1] : nil
+                let next = offset + 1 < characters.count ? characters[offset + 1] : nil
+                let afterWord = previous?.isLetter == true || previous?.isNumber == true
+                let beforeWord = next?.isLetter == true || next?.isNumber == true
+                if !afterWord, beforeWord {
+                    candidates.append((index, offset))
+                } else if previous != nil, !beforeWord, let candidate = candidates.popLast() {
+                    openers[candidate.word].insert(candidate.offset)
+                }
+            }
+            if hasTerminal(text) { candidates.removeAll() }
+        }
+        return openers
+    }
+
+    private static func readQuotes(in text: String, opening: Set<Int>, open: inout [Character]) -> Bool {
         let characters = Array(text)
         var quoted = !open.isEmpty
         for (index, character) in characters.enumerated() {
@@ -97,6 +124,15 @@ struct TranscriptCleanup {
             let next = index + 1 < characters.count ? characters[index + 1] : nil
             if (character == "'" || character == "’"), previous?.isLetter == true, next?.isLetter == true {
                 continue // Apostrophe within a word.
+            }
+            if opening.contains(index) {
+                open.append(character)
+                quoted = true
+                continue
+            }
+            if character == "'", previous?.isLetter != true, previous?.isNumber != true,
+               next?.isLetter == true || next?.isNumber == true {
+                continue // A leading elision such as 'tis or '90s, as VoiceTiming reads it.
             }
             if character == open.last {
                 open.removeLast()

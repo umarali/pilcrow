@@ -5,6 +5,24 @@ import os
 
 let voiceLog = Logger(subsystem: "org.pilcrow.app", category: "voice")
 
+/// The analyzer work that runs before the microphone opens.
+@MainActor
+protocol AnalyzerPreparation: AnyObject {
+    func preferredFormat() async -> AVAudioFormat?
+    func prepare(in format: AVAudioFormat) async throws
+    func cancelAnalyzer() async
+}
+
+@MainActor
+protocol NarrationSegment: AnalyzerPreparation {
+    var outcome: VoiceSegment.Outcome? { get }
+    func abort()
+    func abortForBacklog()
+    func run(_ conversion: VoiceAudio.Conversion, timing: VoiceTiming) async -> VoiceSegment.Outcome
+}
+
+extension VoiceSegment: NarrationSegment {}
+
 @MainActor
 final class VoiceNarration {
     enum Feedback: Equatable {
@@ -102,7 +120,7 @@ final class VoiceNarration {
     private var defaultInputListener: AudioObjectPropertyListenerBlock?
     private var input: Input?
     private var route = 0
-    private var currentSegment: VoiceSegment?
+    private var currentSegment: (any NarrationSegment)?
     private var restarts = RetryWindow(duration: .seconds(60))
     private var transcript = Transcript()
     private var waiter: CheckedContinuation<Void, Never>?
@@ -142,11 +160,8 @@ final class VoiceNarration {
         state = .warming
         voiceLog.notice("Session clock origin at uptime \(self.sessionStart, privacy: .public)")
         let firstSegment = makeSegment(model)
-        guard let format = await firstSegment.preferredFormat(), !Task.isCancelled else {
-            if !Task.isCancelled { report(.analyzer) }
-            return
-        }
-        do { try await firstSegment.prepare(in: format) }
+        let format: AVAudioFormat
+        do { format = try await Self.prepare(firstSegment, within: Self.preparationLimit) }
         catch {
             if !Task.isCancelled { report(.analyzer) }
             return
@@ -173,6 +188,7 @@ final class VoiceNarration {
             let anchor = timing.audioStart
             voiceLog.notice("First microphone buffer at uptime \(hostSeconds, privacy: .public); input latency \(latency, privacy: .public) s; segment anchor \(anchor, privacy: .public)")
             let segment = prepared ?? makeSegment(model)
+            let needsPreparation = prepared == nil
             prepared = nil
             let conversion: VoiceAudio.Conversion
             do {
@@ -182,8 +198,8 @@ final class VoiceNarration {
                 fail(.conversion)
                 return
             }
-            currentSegment = segment
-            let outcome = await segment.run(conversion, format: format, timing: timing)
+            let outcome = await runSegment(segment, needsPreparation: needsPreparation, conversion: conversion,
+                                           format: format, timing: timing)
             guard !Task.isCancelled else { return }
             if case .drainTimedOut = outcome {
                 transcript.retainTimedOutTail()
@@ -198,16 +214,155 @@ final class VoiceNarration {
             case .discardRoute, .recover:
                 if action == .discardRoute { audio.discard(route: first.route) }
                 voiceLog.notice("Retiring interrupted microphone segment")
-                // Cancellation must not hold up the buffered input for the next segment.
-                Task { await segment.cancelAnalyzer() }
             case .stop(let failure):
                 fail(failure)
-                Task { await segment.cancelAnalyzer() }
                 return
             }
             previousEnd = await conversion.endUptime
             guard !Task.isCancelled else { return }
-            currentSegment = nil
+        }
+    }
+
+    /// Preparation owns shutdown until it succeeds. Once analysis starts, its outcome owns
+    /// shutdown. Stop and backlog only end the segment, so they cannot queue a second shutdown.
+    func runSegment(_ segment: any NarrationSegment, needsPreparation: Bool, conversion: VoiceAudio.Conversion,
+                    format: AVAudioFormat, timing: VoiceTiming, within limit: Duration = preparationLimit,
+                    abandoned: AbandonedPreparations = .shared) async -> VoiceSegment.Outcome {
+        currentSegment = segment
+        defer { currentSegment = nil }
+        if needsPreparation {
+            do { _ = try await Self.prepare(segment, in: format, within: limit, abandoned: abandoned) }
+            catch {
+                // Backlog or Stop may already have ended the segment while preparation was waiting.
+                return segment.outcome ?? .failed(.analyzer)
+            }
+        }
+        let outcome = await segment.run(conversion, timing: timing)
+        if outcome != .finished {
+            // A stuck shutdown must not delay the next route or Stop.
+            Task { await segment.cancelAnalyzer() }
+        }
+        return outcome
+    }
+
+    private static let preparationLimit: Duration = .seconds(10)
+
+    /// Warm-ups the caller gave up on whose work, or the shutdown it asked for, has not returned
+    /// yet. Speech can ignore both cancellation and shutdown, so each one may hold its segment for
+    /// good. Once `limit` are outstanding, preparation fails at once instead of leaving another
+    /// worker or shutdown suspended.
+    @MainActor
+    final class AbandonedPreparations {
+        static let shared = AbandonedPreparations(limit: 2)
+        let limit: Int
+        fileprivate(set) var outstanding = 0
+
+        init(limit: Int) { self.limit = limit }
+    }
+
+    @MainActor
+    private final class PreparationWaiter {
+        var continuation: CheckedContinuation<AVAudioFormat, Error>?
+        /// The format and prepare calls. Cancelled when the caller gives up, in case Speech listens.
+        var worker: Task<Void, Never>?
+        /// Set while the analyzer prepares, so giving up can ask it to shut down.
+        var shutdown: (@MainActor () async -> Void)?
+        private var abandoned: AbandonedPreparations?
+        /// After giving up: the worker, plus the shutdown it asked for, that haven't returned.
+        private var running = 0
+
+        /// Returns false once an earlier outcome has resumed the caller.
+        @discardableResult
+        func resume(with result: Result<AVAudioFormat, Error>) -> Bool {
+            guard let continuation else { return false }
+            self.continuation = nil
+            continuation.resume(with: result)
+            return true
+        }
+
+        /// Ends the caller's wait while the work still runs. Asks a preparing analyzer to shut down
+        /// on its own task, since the suspended worker can't, and counts the work until both the
+        /// worker and that shutdown have returned. A shutdown can end the preparation and then
+        /// hang itself.
+        func giveUp(with error: Error, counting ledger: AbandonedPreparations) -> Bool {
+            guard resume(with: .failure(error)) else { return false }
+            worker?.cancel()
+            abandoned = ledger
+            ledger.outstanding += 1
+            running = 1
+            if let shutdown {
+                running += 1
+                Task {
+                    await shutdown()
+                    self.ended()
+                }
+            }
+            return true
+        }
+
+        func workEnded() {
+            shutdown = nil
+            ended()
+        }
+
+        private func ended() {
+            guard let abandoned else { return }
+            running -= 1
+            guard running == 0 else { return }
+            abandoned.outstanding -= 1
+            self.abandoned = nil
+        }
+    }
+
+    /// Speech can hang while choosing a format or preparing, and it often ignores cancellation.
+    /// Gives up after `limit` or on cancellation, passes the cancellation on to that work and,
+    /// if the analyzer is preparing, asks it to shut down. A format that arrives later is not
+    /// prepared, and a preparation that finishes later is shut down again; neither reaches the
+    /// session. Later segments pass the session's `format`. While `abandoned` is full, fails as
+    /// an analyzer failure without starting any work.
+    static func prepare(_ segment: some AnalyzerPreparation, in known: AVAudioFormat? = nil,
+                        within limit: Duration,
+                        abandoned: AbandonedPreparations = .shared) async throws -> AVAudioFormat {
+        guard abandoned.outstanding < abandoned.limit else {
+            voiceLog.notice("Speech analyzer still busy with \(abandoned.outstanding, privacy: .public) abandoned preparations")
+            throw VoiceFailure.analyzer
+        }
+        let waiter = PreparationWaiter()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                waiter.continuation = continuation
+                let deadline = Task { @MainActor in
+                    try await Task.sleep(for: limit)
+                    if waiter.giveUp(with: VoiceFailure.analyzer, counting: abandoned) {
+                        voiceLog.notice("Speech analyzer preparation timed out")
+                    }
+                }
+                waiter.worker = Task { @MainActor in
+                    defer { waiter.workEnded() }
+                    do {
+                        let found: AVAudioFormat? = if let known { known } else { await segment.preferredFormat() }
+                        guard let format = found else { throw VoiceFailure.analyzer }
+                        // The caller has given up, so don't load the model for a session that has ended.
+                        guard waiter.continuation != nil else {
+                            deadline.cancel()
+                            return
+                        }
+                        waiter.shutdown = { await segment.cancelAnalyzer() }
+                        try await segment.prepare(in: format)
+                        deadline.cancel()
+                        // Preparation can finish after the early shutdown. Both calls belong to
+                        // the waiter and its slot stays taken until both return.
+                        if !waiter.resume(with: .success(format)) { await segment.cancelAnalyzer() }
+                    } catch {
+                        deadline.cancel()
+                        // A partial preparation may also need cleanup after a framework error.
+                        // If a timeout or Stop already took ownership, it has requested shutdown.
+                        _ = waiter.giveUp(with: error, counting: abandoned)
+                    }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in _ = waiter.giveUp(with: CancellationError(), counting: abandoned) }
         }
     }
 
@@ -441,10 +596,7 @@ final class VoiceNarration {
         stopWatchingDefaultInput()
         audio.finish(discarding: true)
         analysis?.cancel()
-        if let currentSegment {
-            currentSegment.abort()
-            Task { await currentSegment.cancelAnalyzer() }
-        }
+        currentSegment?.abort()
         settle()
     }
 

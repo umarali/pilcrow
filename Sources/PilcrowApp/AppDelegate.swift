@@ -34,16 +34,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var colour = PilcrowColour.load(from: .standard)
     private var annotateRetry: Task<Void, Never>?
     private var session: AnnotationSession?
-    private let exports = ExportStore()
-    private let outbox = OutboxStore()
-    private var preview: ApprovalPreview?
+    private let exports: ExportStore
+    private let outbox: OutboxStore
+    /// Builds Review for a held capture. Tests record a stand-in instead of a window.
+    private let makeReview: (FinishedCapture, ReviewEvents) -> any ReviewPresenting
+    private var preview: (any ReviewPresenting)?
     private var hud: FinishHUD?
-    private var finishedCapture: FinishedCapture?
-    private var clearingSent = false
+    /// The capture the HUD and **Review last capture…** open. Internal for tests.
+    var finishedCapture: FinishedCapture?
+    private var retention: Task<Void, Never>?
+    private(set) var clearingSent = false
     private var quitting = false
-    private var deliveryBusy: Bool { finishedCapture?.isSending == true || preview?.isSending == true }
+    /// Review waits for the store to protect its capture before it shows.
+    private var openingReview = false
+    private var removingCapture = false
+    private var deliveryBusy: Bool { removingCapture || openingReview || finishedCapture?.isSending == true || preview?.isSending == true }
     private var displayLayout: [CGDirectDisplayID: DisplayLayout] = [:]
-    private var checkingStart = false
+    /// Start is waiting for its permission check. Internal for tests.
+    var checkingStart = false
     private var finishing = false
 
     private struct DisplayLayout: Equatable {
@@ -51,11 +59,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let scale: CGFloat
     }
 
+    /// Tests pass disposable stores and keep Review's window hidden.
+    init(outbox: OutboxStore = OutboxStore(), exports: ExportStore = ExportStore(),
+         makeReview: @escaping (FinishedCapture, ReviewEvents) -> any ReviewPresenting = { capture, events in
+             ApprovalPreview(capture: capture, statusChanged: events.statusChanged,
+                             discarded: events.discarded, finished: events.finished)
+         }) {
+        self.outbox = outbox
+        self.exports = exports
+        self.makeReview = makeReview
+        super.init()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         Task {
             await exports.removeStale()
             if !(await outbox.pruneBeforeSend()) { showResult("Couldn’t remove expired captures") }
         }
+        retention = Retention.repeating { [weak self] in await self?.removeExpiredCaptures() }
         displayLayout = snapshotDisplays()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         let menu = makeStatusMenu()
@@ -195,7 +216,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func presentSettings() {
         if settings == nil {
             settings = SettingsWindow(hotKeys: hotKeys, recorder: recorder, permissions: permissions,
-                outbox: outbox, colour: colour, canClear: { [weak self] in self?.canClearCaptures == true },
+                outbox: outbox, exports: exports, colour: colour, canClear: { [weak self] in self?.canClearCaptures == true },
                 clear: { [weak self] in self?.clearSentCaptures() },
                 colourChanged: { [weak self] colour in
                     guard let self else { return }
@@ -246,7 +267,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings?.close()
         hud?.dismiss()
         hud = nil
-        let current = AnnotationSession(exports: exports, outbox: outbox, hotKeys: hotKeys, colour: colour, closing: { [weak self] in
+        // The receipt uses the colour this session draws with, even if Settings changes it later.
+        let sessionColour = colour
+        let current = AnnotationSession(exports: exports, outbox: outbox, hotKeys: hotKeys, colour: sessionColour, closing: { [weak self] in
             self?.finishing = true
             self?.updateStatusIcon()
             self?.start.isEnabled = false
@@ -284,7 +307,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 do { try capture.copy(); copied = true }
                 catch { copied = false }
                 let notice = self.showResult(saveFailed ? "Couldn’t save capture" : (copied ? "Copied · ⌘V" : "Couldn’t copy capture"))
-                self.showHUD(capture, copied: copied, saveFailed: saveFailed, successNotice: copied && !saveFailed ? notice : nil)
+                self.showHUD(capture, colour: sessionColour, copied: copied, saveFailed: saveFailed,
+                             successNotice: copied && !saveFailed ? notice : nil)
                 let milliseconds = (ProcessInfo.processInfo.systemUptime - approval.finishStartedAt) * 1000
                 stateLog.notice("Finish-to-HUD: \(milliseconds, privacy: .public) ms, including voice drain")
                 self.finishing = false
@@ -304,12 +328,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func showHUD(_ capture: FinishedCapture, copied: Bool, saveFailed: Bool, successNotice: UUID?) {
+    /// The hourly pass. Review holds its capture through the stores, so it stays until Review closes.
+    private func removeExpiredCaptures() async {
+        let last = finishedCapture
+        let lastWasStored = await last?.isStored() == true
+        if !(await outbox.pruneBeforeSend()) {
+            stateLog.error("Outbox retention: failed on the hourly pass")
+        }
+        await exports.removeStale()
+        // Forget a last capture this pass removed, or a words-only one past 24 hours, so
+        // neither the menu nor its receipt reopens it.
+        guard let last else { return }
+        let removed = lastWasStored ? !(await last.isStored()) : false
+        let expired = Date().timeIntervalSince(last.approval.finishedAt) > DeliveryText.retention
+        guard removed || expired, finishedCapture === last, preview?.capture !== last else { return }
+        forget(last)
+    }
+
+    /// Let go of the last capture and its receipt, including the receipt's Review action.
+    private func forget(_ capture: FinishedCapture) {
+        if finishedCapture === capture { finishedCapture = nil }
+        if let hud, hud.shows(capture) {
+            hud.dismiss()
+            self.hud = nil
+        }
+    }
+
+    private func showHUD(_ capture: FinishedCapture, colour: PilcrowColour, copied: Bool, saveFailed: Bool, successNotice: UUID?) {
         hud?.dismiss()
-        let hud = FinishHUD(capture: capture, copied: copied, saveFailed: saveFailed,
+        let hud = FinishHUD(capture: capture, copied: copied, saveFailed: saveFailed, colour: colour,
             review: { [weak self] in self?.review(capture) },
             didDismiss: { [weak self] in
                 if let successNotice { self?.expireResult(successNotice) }
+                // A faded receipt is done; drop it so it holds nothing.
+                if self?.hud?.dismissed == true { self?.hud = nil }
             })
         self.hud = hud
         hud.show()
@@ -318,28 +370,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func reviewLastCapture() {
         guard canShowSettings, let capture = finishedCapture else { return }
         hud?.dismiss()
-        if let preview { preview.bringForward() }
-        else { review(capture) }
+        review(capture)
     }
 
-    private func review(_ capture: FinishedCapture) {
-        guard !capture.isSending else { return }
-        let preview = ApprovalPreview(capture: capture,
-            statusChanged: { [weak self] in self?.showResult($0) },
-            discarded: { [weak self] in self?.captureDiscarded(capture) },
-            finished: { [weak self] in self?.preview = nil })
-        self.preview = preview
-        preview.show()
+    /// Both Review entry points, the menu and the receipt, open only the last capture while
+    /// no session, Start check, Clear, send or Quit is under way.
+    private func canReview(_ capture: FinishedCapture) -> Bool {
+        canShowSettings && finishedCapture === capture && !capture.isSending && !capture.isDiscarded
+    }
+
+    /// Review shows only a capture the stores now protect. One that retention or Clear
+    /// already removed is unavailable and forgotten; a busy one stays for another try.
+    /// The returned task lets tests wait for the stores.
+    @discardableResult
+    func review(_ capture: FinishedCapture) -> Task<Void, Never>? {
+        guard canReview(capture) else { return nil }
+        if let preview { preview.bringForward(); return nil }
+        openingReview = true
+        return Task {
+            let held = await capture.hold()
+            openingReview = false
+            switch held {
+            case .held: break
+            case .gone:
+                forget(capture)
+                showResult("Capture no longer available")
+                return
+            case .busy:
+                showResult("Capture busy. Try again.")
+                return
+            case .failed:
+                showResult("Couldn’t open capture")
+                return
+            }
+            // The hourly pass may have let go of this capture while the stores worked.
+            guard canReview(capture), preview == nil else {
+                await capture.release()
+                return
+            }
+            let preview = makeReview(capture, ReviewEvents(
+                statusChanged: { [weak self] in self?.showResult($0) },
+                discarded: { [weak self] in self?.captureDiscarded(capture) },
+                finished: { [weak self] in
+                    self?.preview = nil
+                    Task { await capture.release() }
+                }))
+            self.preview = preview
+            preview.show()
+        }
     }
 
     private func captureDiscarded(_ capture: FinishedCapture) {
         hud?.dismiss()
         hud = nil
         finishedCapture = nil
-        showResult("Discarded capture")
+        removingCapture = true
+        showResult("Removing capture…")
         Task {
-            do { try await capture.finishDiscard() }
-            catch { showResult("Couldn’t remove capture") }
+            defer { removingCapture = false; settings?.refreshCaptures() }
+            do {
+                try await capture.finishDiscard()
+                showResult("Discarded capture")
+            } catch {
+                showResult("Couldn’t remove capture. Retry in Settings → Clear.")
+            }
         }
     }
 
@@ -378,6 +472,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         quitting = true
         start.isEnabled = false
         session?.stopVoice()
+        retention?.cancel()
         Task {
             hud?.dismiss()
             await exports.keepOnly(nil)
@@ -410,19 +505,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func clearSentCaptures() {
-        guard canClearCaptures else { return }
+    /// Settings → Clear. The returned task lets tests wait for the stores.
+    @discardableResult
+    func clearSentCaptures() -> Task<Void, Never>? {
+        guard canClearCaptures else { return nil }
         clearingSent = true
         settings?.refreshCaptures()
         hud?.dismiss()
+        hud = nil
         preview?.cancel()
-        Task {
+        return Task {
             defer { clearingSent = false; settings?.refreshCaptures() }
-            do {
-                try await outbox.prune(clearAll: true)
-                finishedCapture = nil
-                showResult("Cleared recent captures")
-            } catch { showResult("Couldn’t clear some recent captures") }
+            // Review is closed. Clear also lets go of its hold, even before the close's release runs.
+            let left = (await exports.removeStale(clearAll: true)).adding(await outbox.prune(clearAll: true))
+            if left.isEmpty {
+                if let last = finishedCapture { forget(last) }
+            } else if let last = finishedCapture, !(await last.isStored()), finishedCapture === last {
+                // Even a partial Clear may have removed the last capture's files.
+                forget(last)
+            }
+            // What another Pilcrow is using stays on disk, so say so; Settings keeps Clear available.
+            showResult(left.report)
         }
     }
 

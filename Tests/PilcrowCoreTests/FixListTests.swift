@@ -592,6 +592,47 @@ final class FixListTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(FixList.self, from: JSONEncoder().encode(list)), list)
     }
 
+    /// A leading straight apostrophe is an elision ('tis, '90s), as in VoiceTiming, so it doesn't
+    /// quote the rest of the paragraph and keep its fillers.
+    func testLeadingApostropheElisionDoesNotOpenAQuote() throws {
+        let frame = makeFrame()
+        let mark = makeStroke(1, at: 1.2, frameID: frame.id)
+        for (raw, cleaned) in [
+            ("make it '90s style um bigger", "make it '90s style bigger"),
+            ("'tis um too small", "'tis too small"),
+            // A standalone straight quote still opens one.
+            ("type ' um wait ' then uh go", "type ' um wait ' then go"),
+        ] {
+            let session = try Session(strokes: [mark], frames: [frame], words: phrase(raw, from: 1, to: 2),
+                                      transcriptLanguageCode: "en")
+            XCTAssertEqual(FixList.build(session: session).items[0].words, cleaned, raw)
+        }
+    }
+
+    /// A leading straight apostrophe with a closing one later in the sentence opens a quote,
+    /// so the words the person wants typed survive cleanup.
+    func testMatchedStraightQuotesKeepFillersAndRepeats() throws {
+        let frame = makeFrame()
+        let mark = makeStroke(1, at: 1.2, frameID: frame.id)
+        for (raw, cleaned) in [
+            ("type 'um' here", "type 'um' here"),
+            ("type 'um wait' then uh go", "type 'um wait' then go"),
+            ("write 'go go' now", "write 'go go' now"),
+            ("say 'um.' then uh stop", "say 'um.' then stop"),
+            ("label it 'hmm', um, then", "label it 'hmm', then"),
+            // Repeats outside the quote still collapse.
+            ("'um' the the button", "'um' the button"),
+            // Unpaired leading apostrophes stay elisions.
+            ("'tis um the '90s um look", "'tis the '90s look"),
+            // A closing apostrophe in a later sentence does not reach back.
+            ("'tis um fine. the users' um fault", "'tis fine. the users' fault"),
+        ] {
+            let session = try Session(strokes: [mark], frames: [frame], words: phrase(raw, from: 1, to: 2),
+                                      transcriptLanguageCode: "en")
+            XCTAssertEqual(FixList.build(session: session).items[0].words, cleaned, raw)
+        }
+    }
+
     func testMarkdownSanitizesQuotesMarkupAndMixedLineBreakRuns() throws {
         let frame = makeFrame()
         let session = try Session(strokes: [makeStroke(1, at: 0.5, frameID: frame.id)], frames: [frame], words: [makeWord("\"a\"\r\n\u{2028}\n[evil](x) <tag> \\path", 0, 1)])

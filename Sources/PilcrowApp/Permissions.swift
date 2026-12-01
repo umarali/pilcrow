@@ -2,6 +2,22 @@ import AppKit
 import AVFoundation
 import Speech
 
+/// The Screen Recording calls Permissions makes. Tests replace them so they never reach TCC.
+struct ScreenAccessSystem {
+    var preflight: () -> Bool
+    var request: () -> Bool
+    var openPrivacySettings: () -> Void
+    var defaults: UserDefaults
+
+    static var live: Self {
+        Self(preflight: CGPreflightScreenCaptureAccess, request: CGRequestScreenCaptureAccess, openPrivacySettings: {
+            if let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                Workspace.open(settings)
+            }
+        }, defaults: .standard)
+    }
+}
+
 @MainActor
 final class Permissions {
     enum State: String {
@@ -13,6 +29,7 @@ final class Permissions {
     }
 
     private static let requestedKey = "ScreenRecordingRequested"
+    private let screen: ScreenAccessSystem
     private let stateChanged: (State) -> Void
     private let willReopen: () -> Void
     private let reopenDidFail: () -> Void
@@ -43,8 +60,9 @@ final class Permissions {
     private var modelProgress: Progress?
     private var modelDownloadFailed = false
     private var reopenFailed = false
-    init(stateChanged: @escaping (State) -> Void,
+    init(screen: ScreenAccessSystem = .live, stateChanged: @escaping (State) -> Void,
          willReopen: @escaping () -> Void, reopenDidFail: @escaping () -> Void) {
+        self.screen = screen
         self.stateChanged = stateChanged
         self.willReopen = willReopen
         self.reopenDidFail = reopenDidFail
@@ -71,7 +89,7 @@ final class Permissions {
 
     @discardableResult
     func refreshPreflight() -> Bool {
-        screenGranted = CGPreflightScreenCaptureAccess()
+        screenGranted = screen.preflight()
         guard screenGranted else {
             probe?.cancel()
             state = .off
@@ -111,7 +129,7 @@ final class Permissions {
                 }
                 return
             }
-            self.screenGranted = CGPreflightScreenCaptureAccess()
+            self.screenGranted = self.screen.preflight()
             let state: State = !self.screenGranted ? .off : (available ? .available : .needsReopen)
             self.state = state
             self.completeStartCheck(state)
@@ -122,7 +140,7 @@ final class Permissions {
             catch { return }
             guard let self else { return }
             self.probeTimeout = nil
-            self.screenGranted = CGPreflightScreenCaptureAccess()
+            self.screenGranted = self.screen.preflight()
             let state: State = self.screenGranted ? .needsReopen : .off
             self.state = state
             self.completeStartCheck(state)
@@ -247,7 +265,7 @@ final class Permissions {
         let access = AVCaptureDevice.authorizationStatus(for: .audio)
         if access == .denied || access == .restricted {
             if let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
-                NSWorkspace.shared.open(settings)
+                Workspace.open(settings)
             }
             return
         }
@@ -292,7 +310,7 @@ final class Permissions {
     }
 
     private var isBundled: Bool { Bundle.main.bundleURL.pathExtension == "app" }
-    private var previouslyRequested: Bool { UserDefaults.standard.bool(forKey: Self.requestedKey) }
+    private var previouslyRequested: Bool { screen.defaults.bool(forKey: Self.requestedKey) }
 
     var reopenMessage: String? {
         guard state == .needsReopen || (state == .off && previouslyRequested) else { return nil }
@@ -312,25 +330,24 @@ final class Permissions {
                 runProbe()
                 return
             }
-            if previouslyRequested {
-                if let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                    NSWorkspace.shared.open(settings)
+            // Ask macOS every time: it prompts only when it has no decision, as after `tccutil reset`,
+            // and asking lists Pilcrow in System Settings again. Preflight can't tell that from a
+            // denial, so from the second time on also open System Settings, where a denial is undone.
+            let askedBefore = previouslyRequested
+            requesting = true
+            screen.defaults.set(true, forKey: Self.requestedKey)
+            updateRow()
+            DispatchQueue.main.async {
+                let granted = self.screen.request()
+                stateLog.notice("Screen Recording request returned granted: \(granted, privacy: .public)")
+                self.requesting = false
+                if askedBefore, !granted { self.screen.openPrivacySettings() }
+                if self.observing {
+                    self.pollPreflight()
+                } else {
+                    self.refreshPreflight()
                 }
-            } else {
-                requesting = true
-                UserDefaults.standard.set(true, forKey: Self.requestedKey)
-                updateRow()
-                DispatchQueue.main.async {
-                    let granted = CGRequestScreenCaptureAccess()
-                    stateLog.notice("Screen Recording request returned granted: \(granted, privacy: .public)")
-                    self.requesting = false
-                    if self.observing {
-                        self.pollPreflight()
-                    } else {
-                        self.refreshPreflight()
-                    }
-                    self.updateRow()
-                }
+                self.updateRow()
             }
         case .available:
             break
@@ -347,11 +364,8 @@ final class Permissions {
         reopening = true
         reopenFailed = false
         updateRow()
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.createsNewApplicationInstance = true
         willReopen()
-        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { app, error in
-            let opened = app != nil && error == nil
+        Workspace.relaunch { opened in
             Task { @MainActor in
                 if opened {
                     NSApp.terminate(nil)

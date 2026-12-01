@@ -17,17 +17,18 @@ struct ShiftArming {
 }
 
 /// Which display takes the mouse and which shows the ring.
-/// The canvas captures the mouse as soon as ⇧ alone is held, so an early ⇧-click or ⇧-drag
-/// never reaches the app underneath; the ring and crosshair wait for `ShiftArming`.
+/// With ⇧ alone held, the canvas can take the next press once an outside
+/// press has ended. Ring and crosshair still wait for `ShiftArming`.
 struct PointerTargets<Display: Equatable>: Equatable {
     let capture: Display?
     let ring: Display?
 
-    init(activeStroke: Display?, underPointer: Display?, aboveToolbar: Bool, shiftHeld: Bool, armed: Bool) {
+    init(activeStroke: Display?, underPointer: Display?, aboveToolbar: Bool, shiftHeld: Bool, armed: Bool,
+         foreignLeftPress: Bool) {
         if let activeStroke {
             capture = activeStroke
             ring = activeStroke
-        } else if aboveToolbar {
+        } else if aboveToolbar || foreignLeftPress {
             capture = nil
             ring = nil
         } else {

@@ -81,10 +81,13 @@ enum DeliveryText {
         let createdAt: Date
     }
 
+    /// Outbox captures and recovery copies are kept this long.
+    static let retention: TimeInterval = 24 * 60 * 60
+
     static func shouldRemove(_ item: RetentionCandidate, now: Date, clearAll: Bool = false) -> Bool {
         guard UUID(uuidString: item.name) != nil, item.isDirectory,
               !item.isSymlink, item.isOwnedByUser else { return false }
-        return clearAll || now.timeIntervalSince(item.createdAt) > 24 * 60 * 60
+        return clearAll || now.timeIntervalSince(item.createdAt) > retention
     }
 }
 
@@ -105,15 +108,68 @@ struct ApprovalExport: Sendable {
     let hudAnchor: CGRect
     /// Uptime when Finish was pressed, before voice drain or capture wait.
     let finishStartedAt: TimeInterval
+    /// When the session received the Finish action. A later publication or send keeps it, so a retry
+    /// never gives MCP or the outbox a fresh 24 hours.
+    let finishedAt: Date
 
     func relocated(to folder: URL) -> ApprovalExport {
         ApprovalExport(id: id, folder: folder, text: text, attachments: attachments,
             imageData: imageData, marks: marks, spokenSummary: spokenSummary,
-            hudAnchor: hudAnchor, finishStartedAt: finishStartedAt)
+            hudAnchor: hudAnchor, finishStartedAt: finishStartedAt, finishedAt: finishedAt)
     }
 
     func imageURLs(in folder: URL) -> [URL] {
         attachments.map { folder.appendingPathComponent($0.name) }
+    }
+}
+
+/// LaunchServices lookups for a Review send, so tests can stand in for NSWorkspace.
+protocol AppLookup {
+    func urlForApplication(toOpen url: URL) -> URL?
+    func urlForApplication(withBundleIdentifier bundleIdentifier: String) -> URL?
+    func bundle(ofApplicationAt url: URL) -> AppBundle?
+}
+
+struct AppBundle: Equatable {
+    let identifier: String
+    /// `CFBundleShortVersionString`, if the app has one.
+    let version: String?
+}
+
+/// A Review send opens its own command file with the app the person opens `.command` files with,
+/// if that app is a terminal known to run them. Anything else, such as an editor, gets Terminal.
+enum SendTerminal {
+    static let terminal = "com.apple.Terminal"
+    /// Bundle identifier to the lowest version that works; empty for any version.
+    /// Each types the quoted script path into a new shell. iTerm2 and Ghostty ask first.
+    /// Ghostty before 1.3.0 types the path unquoted, which breaks on "Application Support".
+    /// Warp builds from April to early May 2026 open the script in Warp's editor instead.
+    static let runners: [String: [Int]] = [terminal: [], "com.googlecode.iterm2": [],
+                                           "com.mitchellh.ghostty": [1, 3, 0],
+                                           "dev.warp.Warp-Stable": [], "dev.warp.Warp-Preview": []]
+
+    /// The lookup reads the handler's Info.plist, which can stall on a slow volume, so it runs
+    /// off the caller's actor. The caller opens the script once this returns.
+    static func resolve(for script: URL, in apps: some AppLookup & Sendable) async -> URL? {
+        await Task.detached { application(for: script, in: apps) }.value
+    }
+
+    static func application(for script: URL, in apps: AppLookup) -> URL? {
+        if let handler = apps.urlForApplication(toOpen: script),
+           let bundle = apps.bundle(ofApplicationAt: handler), let minimum = runners[bundle.identifier],
+           !version(bundle.version).lexicographicallyPrecedes(minimum) {
+            return handler
+        }
+        return apps.urlForApplication(withBundleIdentifier: terminal)
+    }
+
+    /// The numbers of a version such as "1.3.0-main+abc", padded to three. None unless the part
+    /// before any "-" or "+" is dotted numbers, so a Ghostty tip build's commit hash has none.
+    private static func version(_ text: String?) -> [Int] {
+        let parts = (text ?? "").prefix { $0 != "-" && $0 != "+" }.split(separator: ".", omittingEmptySubsequences: false)
+        let numbers = parts.compactMap { Int($0) }
+        guard parts.count > 1, numbers.count == parts.count else { return [] }
+        return numbers + Array(repeating: 0, count: max(0, 3 - numbers.count))
     }
 }
 

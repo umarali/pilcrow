@@ -50,12 +50,22 @@ The paths point to your Mac, so an agent running elsewhere can't open them. Past
 
 ## Sending from Review
 
-Review's **Claude Code** and **Codex** buttons open Terminal.app and start the agent in a project folder you choose once per agent. The message text is passed as the prompt:
+Review's **Claude Code** and **Codex** buttons open a terminal and start the agent in a project folder you choose once per agent. The message text is passed as the prompt:
 
 - `claude -- "<message>"`
 - `codex -i <image>,<image> -- "<message>"`. The images are passed as one comma-separated argument, and left out if any path contains a comma. The message still lists the paths.
 
-Pilcrow finds `claude` or `codex` on your login shell's `PATH` and runs that executable directly, so aliases and shell functions are skipped. If the agent isn't found, its button is disabled. Pilcrow can only tell that Terminal accepted the command, not whether the agent read the message. Other terminals aren't supported yet ([#7](https://github.com/umarali/pilcrow/issues/7)).
+Pilcrow finds `claude` or `codex` on your login shell's `PATH` and runs that executable directly, so aliases and shell functions are skipped. If the agent isn't found, its button is disabled.
+
+### Which terminal
+
+Pilcrow writes each approved send as a separate `send-<UUID>.command` file in the capture folder and opens it with the app your Mac opens `.command` files with, if that app is Terminal, iTerm2, Ghostty 1.3 or later, or Warp. If it's anything else, such as an editor or an older Ghostty, Pilcrow uses Terminal. To change the app, select any `.command` file in Finder, such as a script in a capture you've sent, choose **File → Get Info**, pick the app under **Open with** and click **Change All**.
+
+- **iTerm2** asks "OK to run …?" first. You can turn the question off in that dialog.
+- **Ghostty** asks "Allow Ghostty to execute …?" every time. Versions before 1.3 type the script's path without quotes, and the path contains a space, so Pilcrow uses Terminal for them. Tip builds report a commit hash instead of a version, so they get Terminal too.
+- **Warp** runs the script straight away. Some Warp builds from April and early May 2026 open it in Warp's editor instead; update Warp if that happens.
+
+Pilcrow can only tell that the terminal accepted the script, not whether you allowed it to run or the agent read the message.
 
 ## MCP
 
@@ -98,12 +108,11 @@ Each capture is a folder in `~/Library/Application Support/Pilcrow/Outbox/<id>/`
 
 | File | Purpose |
 |---|---|
-| `message-for-agent.md` | The message with image paths, used for Terminal sends. It ends with a note that the images contain each mark's words. |
-| `message.md` | The message without image paths |
+| `message-for-agent.md` | The message with image paths, used for Review sends. It ends with a note that the images contain each mark's words. |
 | `frame-N.png`, `mark-N.png` | The images |
 | `manifest.json` | Message text, attachment list, frame context and on-screen text. Written last; a capture with a manifest is available over MCP. |
 | `strokes.json` | Raw stroke points for tuning shape recognition. Never sent. |
 | `debug/voice.json` | Recognized words and timings for tuning voice alignment. Never sent. |
-| `send.command` | The script a Review send ran, if any |
+| `send-<UUID>.command` | The agent and project approved for one Review send |
 
-Folders are private (mode 0700). Captures older than 24 hours are deleted when Pilcrow launches, after Finish and before a Review send. See [Privacy](privacy.md#where-its-stored).
+Folders are private (mode 0700). Captures older than 24 hours are deleted when Pilcrow launches, every hour while it runs, after Finish and before a Review send. A capture open in Review stays until you close it. See [Privacy](privacy.md#where-its-stored).

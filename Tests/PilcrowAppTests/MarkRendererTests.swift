@@ -74,6 +74,71 @@ final class MarkRendererTests: XCTestCase {
         XCTAssertTrue(isRed(image, x: 397, y: 172))
     }
 
+    func testUnlinkedArrowIntoAFrameCornerLabelsItsTail() throws {
+        let canvas = CGSize(width: 400, height: 300)
+        let tail = CGPoint(x: 300, y: 200)
+        let arrow = stroke(.arrow(from: nil, to: nil), id: 1, points: [tail, CGPoint(x: 396, y: 296)], canvas: canvas)
+        let badge = try XCTUnwrap(placeBadges([arrow], canvas: canvas)[1])
+        // Every spot beside the head is pushed back onto it by the corner.
+        let head = CGRect(x: 380, y: 280, width: 18, height: 18)
+        XCTAssertFalse(badge.intersects(head), "The badge must not cover its own arrowhead")
+        XCTAssertLessThan(hypot(badge.midX - tail.x, badge.midY - tail.y), 40, "The badge moves beside the tail")
+    }
+
+    func testUnlinkedArrowFromAMarkIntoAFrameCornerLabelsItsShaft() throws {
+        let canvas = CGSize(width: 400, height: 300)
+        let area = Stroke(id: 1, frameID: Frame.ID(), downTime: 0, upTime: 1, points: [NormalizedPoint(x: 0.5, y: 0.5)],
+                          badgeAnchor: NormalizedPoint(x: 0.5, y: 0.5),
+                          shape: .area(.rectangle(PointRect(origin: Point(x: 160, y: 60), size: Size(width: 140, height: 80)))))
+        let arrow = stroke(.arrow(from: 1, to: nil), id: 2, points: [CGPoint(x: 300, y: 200), CGPoint(x: 348, y: 248),
+                                                                     CGPoint(x: 396, y: 296)], canvas: canvas)
+        let badge = try XCTUnwrap(placeBadges([area, arrow], canvas: canvas)[2])
+        XCTAssertFalse(badge.intersects(CGRect(x: 380, y: 280, width: 18, height: 18)))
+        XCTAssertLessThan(hypot(badge.midX - 348, badge.midY - 248), 40,
+                          "Like a linked arrow, it keeps off the outline it leaves")
+    }
+
+    func testPinBadgeStaysWhereCoreHitTestsItUnderALaterArrowhead() throws {
+        let size = Size(width: 400, height: 300)
+        let frame = Frame(id: Frame.ID(), displayID: 1, boundsInPoints: size)
+        var session = Session()
+        try session.addFrame(frame)
+        let pin = try session.beginStroke(at: 0, frame: frame.id, firstPoint: NormalizedPoint(x: 0.5, y: 0.5))
+        session.endStroke(id: pin, at: 0.5)
+        // Core links an arrow whose tip lands on the badge, right of the dot.
+        let core = MarkBadgeGeometry.pinBadge(at: Point(x: 200, y: 150), in: size, id: pin)
+        let samples = [(320.0, 260.0), (216.0, 150.0)].map { NormalizedPoint(x: $0.0 / 400, y: $0.1 / 300) }
+        let arrow = try session.beginStroke(at: 1, frame: frame.id, firstPoint: samples[0])
+        session.append(point: samples[1], to: arrow)
+        session.endStroke(id: arrow, at: 2)
+        XCTAssertEqual(session.liveMarks.last?.shape, .arrow(from: nil, to: pin))
+        let badges = placeBadges(session.liveMarks, canvas: CGSize(width: 400, height: 300))
+        // Pins have one spot, so the badge the arrow points at never moves away from it.
+        XCTAssertEqual(badges[pin], CGRect(x: core.origin.x, y: 300 - core.origin.y - core.size.height,
+                                           width: core.size.width, height: core.size.height))
+    }
+
+    /// Near the right edge the pin's badge flips left of the dot; the renderer and Core must still agree.
+    func testPinBadgeFlippedLeftAtTheRightEdgeStaysWhereCoreHitTestsIt() throws {
+        let size = Size(width: 400, height: 300)
+        let frame = Frame(id: Frame.ID(), displayID: 1, boundsInPoints: size)
+        var session = Session()
+        try session.addFrame(frame)
+        let pin = try session.beginStroke(at: 0, frame: frame.id, firstPoint: NormalizedPoint(x: 392.0 / 400, y: 0.5))
+        session.endStroke(id: pin, at: 0.5)
+        let core = MarkBadgeGeometry.pinBadge(at: Point(x: 392, y: 150), in: size, id: pin)
+        XCTAssertLessThan(core.origin.x + core.size.width, 392, "The badge sits left of the dot")
+        let tip = (core.origin.x + core.size.width / 2, core.origin.y + core.size.height / 2)
+        let samples = [(240.0, 260.0), tip].map { NormalizedPoint(x: $0.0 / 400, y: $0.1 / 300) }
+        let arrow = try session.beginStroke(at: 1, frame: frame.id, firstPoint: samples[0])
+        session.append(point: samples[1], to: arrow)
+        session.endStroke(id: arrow, at: 2)
+        XCTAssertEqual(session.liveMarks.last?.shape, .arrow(from: nil, to: pin))
+        let badges = placeBadges(session.liveMarks, canvas: CGSize(width: 400, height: 300))
+        XCTAssertEqual(badges[pin], CGRect(x: core.origin.x, y: 300 - core.origin.y - core.size.height,
+                                           width: core.size.width, height: core.size.height))
+    }
+
     func testTargetedArrowDrawsItsHeadAtTheTrimmedTipAndBadgeAtTheTail() throws {
         let canvas = CGSize(width: 400, height: 300)
         // End the shaft near a pin and finish with a reverse hook pointing upwards.
@@ -202,6 +267,17 @@ final class MarkRendererTests: XCTestCase {
                           frameSize: Size(width: canvas.width, height: canvas.height), colour: .red) {
             CGPoint(x: $0.x * canvas.width, y: (1 - $0.y) * canvas.height)
         }
+    }
+
+    private func placeBadges(_ strokes: [Stroke], canvas: CGSize) -> [MarkID: CGRect] {
+        guard let context = CGContext(data: nil, width: Int(canvas.width), height: Int(canvas.height),
+                                      bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return [:] }
+        let badges = MarkRenderer.drawInkAndPlaceBadges(strokes, in: context, bounds: CGRect(origin: .zero, size: canvas),
+                                                        frameSize: Size(width: canvas.width, height: canvas.height)) {
+            CGPoint(x: $0.x * canvas.width, y: (1 - $0.y) * canvas.height)
+        }
+        return Dictionary(uniqueKeysWithValues: badges)
     }
 
     private func bitmap(width: Int, height: Int, draw: (CGContext) -> Void) throws -> CGImage {

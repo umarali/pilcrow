@@ -9,6 +9,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private let recorder: ShortcutRecorder
     private let permissions: Permissions
     private let outbox: OutboxStore
+    private let exports: ExportStore
     private let canClear: () -> Bool
     private let changed: () -> Void
     private let model = SettingsPresentation()
@@ -22,12 +23,13 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private var captureRefresh: Task<Void, Never>?
 
     init(hotKeys: HotKeys, recorder: ShortcutRecorder, permissions: Permissions, outbox: OutboxStore,
-         colour: PilcrowColour, canClear: @escaping () -> Bool, clear: @escaping () -> Void,
+         exports: ExportStore, colour: PilcrowColour, canClear: @escaping () -> Bool, clear: @escaping () -> Void,
          colourChanged: @escaping (PilcrowColour) -> Void, changed: @escaping () -> Void) {
         self.hotKeys = hotKeys
         self.recorder = recorder
         self.permissions = permissions
         self.outbox = outbox
+        self.exports = exports
         self.canClear = canClear
         self.changed = changed
         super.init()
@@ -46,7 +48,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         model.reopen = { [weak self] in self?.permissions.reopen() }
         model.showCaptures = { [weak self] in
             guard let self else { return }
-            NSWorkspace.shared.activateFileViewerSelecting([self.outbox.root])
+            Workspace.reveal(self.outbox.root)
         }
         model.clearCaptures = clear
         permissions.changed = { [weak self] in self?.refreshAccess() }
@@ -64,16 +66,29 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             guard let self else { return }
             self.resizeScheduled = false
             guard let content = self.window.contentView else { return }
-            let top = self.window.frame.maxY
-            self.window.setContentSize(NSSize(width: 440, height: ceil(content.fittingSize.height)))
-            self.window.setFrameOrigin(NSPoint(x: self.window.frame.minX, y: top - self.window.frame.height))
+            let fitting = self.window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 440,
+                                                                       height: ceil(content.fittingSize.height))).size
+            let visible = (self.window.screen ?? NSScreen.main)?.visibleFrame
+            self.window.setFrame(Self.frame(fitting: fitting, current: self.window.frame, visible: visible), display: true)
         }
+    }
+
+    /// Keeps the top edge while the content changes height, but stays inside the visible frame:
+    /// the window moves up before it runs off the bottom, and Settings scrolls once it fills the height.
+    nonisolated static func frame(fitting size: NSSize, current: NSRect, visible: NSRect?) -> NSRect {
+        var frame = NSRect(x: current.minX, y: current.maxY - size.height, width: size.width, height: size.height)
+        if let visible {
+            frame.size.height = min(size.height, visible.height)
+            frame.origin.y = min(max(current.maxY - frame.height, visible.minY), visible.maxY - frame.height)
+        }
+        return frame
     }
 
     func show() {
         if !window.isVisible {
-            if let frontmost = NSWorkspace.shared.frontmostApplication, frontmost != .current { previousApp = frontmost }
+            if let frontmost = Workspace.frontmostApplication, frontmost != .current { previousApp = frontmost }
             window.center()
+            scheduleResize()
         }
         permissions.beginObserving()
         refreshCaptures()
@@ -173,9 +188,11 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         captureRefresh?.cancel()
         captureRefresh = Task { [weak self] in
             guard let self else { return }
+            // A recovery copy usually means the outbox is empty or unusable.
             let hasCaptures = await outbox.hasClearableCaptures()
+            let hasRecovery = await exports.hasRecoveryCopies()
             guard !Task.isCancelled else { return }
-            model.canClear = hasCaptures && canClear()
+            model.canClear = (hasCaptures || hasRecovery) && canClear()
         }
     }
 

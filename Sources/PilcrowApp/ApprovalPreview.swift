@@ -17,10 +17,28 @@ private final class ReviewDocument: NSView {
     override var isFlipped: Bool { true }
 }
 
+/// What Review tells the delegate.
+struct ReviewEvents {
+    let statusChanged: (String) -> Void
+    let discarded: () -> Void
+    /// Review closed; the delegate releases the capture's hold.
+    let finished: () -> Void
+}
+
+/// Review as the delegate drives it, so tests can open it without a window.
+@MainActor
+protocol ReviewPresenting: AnyObject {
+    var capture: FinishedCapture { get }
+    var isSending: Bool { get }
+    func show()
+    func bringForward()
+    func cancel()
+}
+
 /// Read-only crops and spoken words; each toolbar action is a single explicit send.
 @MainActor
-final class ApprovalPreview: NSObject, NSWindowDelegate, NSToolbarDelegate {
-    private let capture: FinishedCapture
+final class ApprovalPreview: NSObject, NSWindowDelegate, NSToolbarDelegate, ReviewPresenting {
+    let capture: FinishedCapture
     private let statusChanged: (String) -> Void
     private let discarded: () -> Void
     private let finished: () -> Void
@@ -118,9 +136,10 @@ final class ApprovalPreview: NSObject, NSWindowDelegate, NSToolbarDelegate {
                     image.image = NSImage(cgImage: cgImage, size: .zero)
                     image.imageScaling = .scaleProportionallyUpOrDown
                     image.setAccessibilityLabel("Mark \(mark.number)")
+                    // Join the stack first: AppKit refuses a constraint between views in different hierarchies.
+                    tile.addArrangedSubview(image)
                     image.widthAnchor.constraint(equalTo: tile.widthAnchor).isActive = true
                     image.heightAnchor.constraint(equalToConstant: 220).isActive = true
-                    tile.addArrangedSubview(image)
                 } else {
                     let missing = NSTextField(labelWithString: "Screenshot unavailable")
                     missing.textColor = .secondaryLabelColor
@@ -130,8 +149,8 @@ final class ApprovalPreview: NSObject, NSWindowDelegate, NSToolbarDelegate {
                     let words = NSTextField(wrappingLabelWithString: mark.words)
                     words.font = .systemFont(ofSize: 15)
                     words.isSelectable = true
-                    words.widthAnchor.constraint(equalTo: tile.widthAnchor).isActive = true
                     tile.addArrangedSubview(words)
+                    words.widthAnchor.constraint(equalTo: tile.widthAnchor).isActive = true
                 }
                 row.addArrangedSubview(tile)
             }
@@ -143,8 +162,8 @@ final class ApprovalPreview: NSObject, NSWindowDelegate, NSToolbarDelegate {
             let words = NSTextField(wrappingLabelWithString: capture.approval.spokenSummary)
             words.font = .systemFont(ofSize: 17)
             words.isSelectable = true
-            words.widthAnchor.constraint(equalTo: crops.widthAnchor).isActive = true
             crops.addArrangedSubview(words)
+            words.widthAnchor.constraint(equalTo: crops.widthAnchor).isActive = true
         }
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
@@ -219,7 +238,7 @@ final class ApprovalPreview: NSObject, NSWindowDelegate, NSToolbarDelegate {
         catch { window.subtitle = "Couldn’t copy capture"; statusChanged(window.subtitle) }
     }
 
-    @objc private func showInFinder() { NSWorkspace.shared.activateFileViewerSelecting([capture.approval.folder]) }
+    @objc private func showInFinder() { Workspace.reveal(capture.approval.folder) }
 
     @objc private func projectMenu(_ sender: NSButton) {
         guard !isSending, let raw = sender.identifier?.rawValue else { return }

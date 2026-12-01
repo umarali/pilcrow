@@ -2,10 +2,13 @@ import Foundation
 
 /// Classifies completed ink without changing its recorded points.
 public enum ShapeRecognizer {
-    public static let version = "d28-forgiving-v4"
+    public static let version = "d28-forgiving-v12"
     private static let arrowMargin = 20.0
     private static let straightnessLimit = 1.2
     private static let minimumShaftLength = 30.0
+    private static let maximumEndGapFraction = 0.28
+    private static let maximumTrimFraction = 0.4
+    private static let maximumLeadInFraction = 0.23
     private static let loopSamples = 160
     private static let bendWindow = 10.0
 
@@ -39,10 +42,38 @@ public enum ShapeRecognizer {
         guard let length = offsets.last, length.isFinite else { return Recognition(shape: .mark) }
         let canEncloseArea = min(box.size.width, box.size.height) >= 3 && length >= 16
         if canEncloseArea {
-            let interval = closedInterval(in: ink, offsets: offsets, length: length, box: box)
-            if let area = recognizeArea(ink, offsets: offsets, interval: interval) {
-                return Recognition(shape: .area(area))
+            let endGap = distance(first, ink[ink.count - 1])
+            // A nearly closed outline often fits as drawn. Preserve its full
+            // bounds and search for a tighter join only to recover a miss.
+            let nearlyClosed = endGap <= 3.5
+            let untrimmed = nearlyClosed ? recognizeArea(ink, offsets: offsets, interval: nil) : nil
+            if let untrimmed, untrimmed != .freeform { return Recognition(shape: .area(untrimmed)) }
+            let interval = closedInterval(in: ink, offsets: offsets, length: length, box: box, endGap: endGap)
+            let area: MarkShape.Area?
+            if nearlyClosed && interval == nil {
+                area = untrimmed
+            } else {
+                area = recognizeArea(ink, offsets: offsets, interval: interval) ?? untrimmed
             }
+            // Offset ends can miss the ordinary end-to-end closure gate even
+            // when the part between them is a single tight oval.
+            if area == .freeform || (interval == nil && area == nil && endGap > maximumEndGapFraction * diagonal) {
+                let span = min(box.size.width, box.size.height)
+                if span >= 12, endGap > trimSeamTolerance(shortSide: span), endGap <= 0.6 * span {
+                    // If the ordinary search found a join, keep that same circuit.
+                    // An interval with stray ink at both ends cannot qualify here.
+                    if interval == nil || interval?.upperBound == length,
+                       let oval = ovalWithOffsetEnds(ink, span: span, matching: interval?.lowerBound) {
+                        return Recognition(shape: .area(oval))
+                    }
+                    if interval == nil || interval?.lowerBound == 0,
+                       let oval = ovalWithOffsetEnds(Array(ink.reversed()), span: span,
+                                                     matching: interval.map { length - $0.upperBound }) {
+                        return Recognition(shape: .area(oval))
+                    }
+                }
+            }
+            if let area { return Recognition(shape: .area(area)) }
         }
 
         let bend = firstSharpBend(in: ink, offsets: offsets)
@@ -50,7 +81,7 @@ public enum ShapeRecognizer {
         // A tiny loop at the end of a hook should not swallow a headed arrow.
         if head == nil, canEncloseArea,
            let interval = loopWithLongTail(in: ink, offsets: offsets, length: length),
-           let area = recognizeArea(ink, offsets: offsets, interval: interval, preservingTailOnly: true) {
+           let area = recognizeArea(ink, offsets: offsets, interval: interval, fromLongTailSearch: true) {
             return Recognition(shape: .area(area))
         }
 
@@ -66,7 +97,8 @@ public enum ShapeRecognizer {
     }
 
     private static func recognizeArea(_ original: [Point], offsets: [Double],
-                                      interval: ClosedRange<Double>?, preservingTailOnly: Bool = false) -> MarkShape.Area? {
+                                      interval: ClosedRange<Double>?, fromLongTailSearch: Bool = false,
+                                      allowForgivingOval: Bool = true) -> MarkShape.Area? {
         let loop = interval.map { clip(original, offsets: offsets, to: $0) } ?? original
         let loopBox = bounds(of: loop, first: loop[0])
         let shortSide = min(loopBox.size.width, loopBox.size.height)
@@ -74,7 +106,7 @@ public enum ShapeRecognizer {
         let gap = distance(loop[0], loop[loop.count - 1])
         let loopOffsets = pathOffsets(loop)
         guard shortSide >= 3, let loopLength = loopOffsets.last, loopLength >= 16,
-              gap <= 0.28 * diagonal else { return nil }
+              gap <= maximumEndGapFraction * diagonal else { return nil }
         if gap > 0.55 * shortSide, isMissingSide(loop, offsets: loopOffsets, length: loopLength, span: shortSide) {
             return nil
         }
@@ -95,58 +127,409 @@ public enum ShapeRecognizer {
             return Point(x: x * cosine + y * sine, y: y * cosine - x * sine)
         }
         let orientedBox = bounds(of: oriented, first: oriented[0])
+        let orientedShortSide = min(orientedBox.size.width, orientedBox.size.height)
         let scale = max(loopBox.size.width, loopBox.size.height)
         let frameArea = loopBox.size.width / scale * (loopBox.size.height / scale)
         let orientedArea = orientedBox.size.width / scale * (orientedBox.size.height / scale)
         let useOrientedBox = orientedBox.isValid && orientedArea < frameArea
         guard enclosesArea(useOrientedBox ? oriented : loop, box: useOrientedBox ? orientedBox : loopBox) else { return nil }
 
-        let circuit = angularTravel(closed, around: center)
-        let overall = angularTravel(original, around: center)
-        let fullTurn = 2 * Double.pi
-        guard shortSide >= 12,
-              abs(abs(circuit.net) - fullTurn) < 1e-6,
-              circuit.total <= 1.4 * fullTurn,
-              abs(overall.net) <= 1.4 * fullTurn else { return preservingTailOnly ? nil : .freeform }
-
-        if let interval {
-            let limit = max(14, 0.3 * shortSide)
-            // Most discarded samples lie close to the seam or follow the loop. The
-            // sampled ring gives a quick upper bound when a sample is close to a vertex.
-            for (point, offset) in zip(original, offsets) where !interval.contains(offset) {
-                if !samples.contains(where: { distance(point, $0) <= limit }),
-                   nearestGap(to: point, on: closed) > limit {
+        guard shortSide >= 12 else { return fromLongTailSearch ? nil : .freeform }
+        // A second loop drawn beside the first keeps its ink, whether it was trimmed or retained.
+        guard !closesSecondLoop(original, offsets: offsets, maximumTravel: 0.5 * perimeter) else { return .freeform }
+        let relative = loop.map { Point(x: ($0.x - center.x) / scale, y: ($0.y - center.y) / scale) }
+        let loopArea = area(relative)
+        var overlap = 0.0
+        var seamDentAllowance = 0.0
+        if let interval, let length = offsets.last {
+            let seamLimit = trimSeamTolerance(shortSide: shortSide)
+            let leadInMargin = max(14, 0.3 * shortSide)
+            let rim = Outline(closed)
+            let exitLength = length - interval.upperBound
+            let leadIn = clip(original, offsets: offsets, to: 0...interval.lowerBound)
+            let exit = clip(original, offsets: offsets, to: interval.upperBound...length)
+            // Judge both ends alike. Ink that follows the rim draws the same loop again. Ink that
+            // leaves it can stay within the lead-in margin for a fifth of the perimeter. Only
+            // pen-down ink can reach farther, as the pen travels to where the loop starts. Capture-1126
+            // mark 5 travels 19% of its perimeter that way; the stem of a p, b or 6 travels 25% or more.
+            // Measure the perimeter around the hull, which a wobbly rim does not lengthen.
+            let rimHull = convexHull(loop)
+            let rimLength = pathOffsets(rimHull + rimHull.prefix(1)).last ?? perimeter
+            var distantLeadIn = false
+            for (tail, travel, atPenDown) in [(leadIn, interval.lowerBound, true), (exit, exitLength, false)] {
+                guard tail.contains(where: { !rim.isWithin(seamLimit, of: $0) }) else { continue }
+                // Compare travel as well as area. A long straight underline has no
+                // area, and a curl can have little signed area if it doubles back.
+                let relativeTail = tail.map { Point(x: ($0.x - center.x) / scale, y: ($0.y - center.y) / scale) }
+                guard area(convexHull(relativeTail)) <= 0.12 * loopArea else { return .freeform }
+                if tail.allSatisfy({ rim.isWithin(leadInMargin, of: $0) }) {
+                    guard travel <= 0.20 * rimLength else { return .freeform }
+                } else {
+                    guard atPenDown, travel <= maximumLeadInFraction * rimLength else { return .freeform }
+                    distantLeadIn = true
+                }
+            }
+            // Treat an interior hook alike at pen-down and pen-up. A chord
+            // returning to the rim has no interior endpoint to qualify it.
+            for (tail, travel, endpoint) in [(leadIn, interval.lowerBound, original[0]),
+                                             (exit, exitLength, original[original.count - 1])] {
+                guard cutsInterior(tail, of: rim, tolerance: seamLimit) else { continue }
+                let localDepth = 0.3 * orientedShortSide
+                guard gap <= max(4, 0.08 * orientedShortSide), travel <= 0.5 * orientedShortSide,
+                      rim.contains(endpoint), !rim.isWithin(0.5 * seamLimit, of: endpoint),
+                      !cutsInterior(tail, of: rim, tolerance: localDepth) else { return .freeform }
+                seamDentAllowance = localDepth / scale
+            }
+            overlap = exitLength
+            if distantLeadIn {
+                guard gap <= seamLimit else { return .freeform }
+                if !fromLongTailSearch,
+                   hookTip(in: original, offsets: offsets, length: length,
+                           firstBend: firstSharpBend(in: original, offsets: offsets)) != nil {
                     return .freeform
+                }
+            } else {
+                overlap += interval.lowerBound
+            }
+        }
+
+        let windsAroundFrameCenter = windsOnce(closed, original: original, around: center)
+        let hull = convexHull(relative)
+        let hullArea = area(hull)
+        guard hullArea > 0 else { return .freeform }
+        let hullCoverage = loopArea / hullArea
+        let hullOutline = hull + hull.prefix(1)
+        let hullPerimeter = pathOffsets(hullOutline).last ?? 0
+        // Four times area over perimeter is the diameter of a circle and
+        // scales with the width of a narrow oval, independent of its tilt.
+        let hullDiameter = 4 * hullArea / hullPerimeter
+        let seam = interpolate(loop[0], loop[loop.count - 1], fraction: 0.5)
+        let dentLimit = 0.13 * hullDiameter
+        let window = max(2, Int((0.16 * shortSide / perimeter * Double(sampleCount)).rounded()))
+        let turns = localTurns(samples, window: window)
+        let corners = cornerIndices(turns, window: window, minimumAngle: 52)
+        if windsAroundFrameCenter, hullCoverage >= 0.8 {
+            let boxCorners = corners.count == 3 ? cornerIndices(turns, window: window, minimumAngle: 42) : corners
+            if (4...5).contains(boxCorners.count),
+               hasStraightRuns(samples, ink: loop, corners: boxCorners, span: shortSide) {
+                return .rectangle(loopBox)
+            }
+            if corners.count == 3, hasStraightRuns(samples, ink: loop, corners: corners, span: shortSide) {
+                return .freeform
+            }
+            if corners.count <= 3 {
+                let fit = fittedOutline(oriented, in: orientedBox, displayedBounds: loopBox)
+                if fit != .freeform {
+                    return preservingOvalContour(in: fit, ink: relative, hull: hullOutline, dentLimit: dentLimit,
+                                                 samples: samples, seam: seam, diameter: hullDiameter * scale,
+                                                 seamDentAllowance: seamDentAllowance)
                 }
             }
         }
 
-        // The fallback can recognize a long-tailed loop, but only the normal
-        // seam search can trim ink for a fitted outline.
-        if preservingTailOnly { return nil }
+        // Allow a looser fit only for a tightly closed, mostly convex
+        // contour with curvature spread around a single simple circuit.
+        // A loop that needed the interior hook allowance must pass the usual
+        // fit: combining both relaxations turns a heart started in its cleft
+        // into an oval.
+        guard allowForgivingOval, seamDentAllowance == 0,
+              overlap <= maximumTrimFraction * perimeter,
+              gap <= 0.08 * orientedShortSide,
+              hullCoverage >= 0.88, corners.count <= 3 else { return .freeform }
+        let curvatureWindow = max(2, Int((0.16 * hullDiameter * scale / perimeter * Double(sampleCount)).rounded()))
+        let curvedSamples = localTurns(samples, window: curvatureWindow).count { $0 >= 8 * .pi / 180 }
+        guard Double(curvedSamples) >= 0.66 * Double(samples.count) else { return .freeform }
 
-        let relative = loop.map { Point(x: ($0.x - center.x) / scale, y: ($0.y - center.y) / scale) }
-        let hullArea = area(convexHull(relative))
-        let loopArea = area(relative)
-        guard loopArea >= 0.8 * hullArea else { return .freeform }
+        return preservingOvalContour(
+            in: fittedOutline(oriented, in: orientedBox, displayedBounds: loopBox, forgivingOval: true),
+            ink: relative, hull: hullOutline, dentLimit: dentLimit, samples: samples, seam: seam, diameter: hullDiameter * scale,
+            seamDentAllowance: 0)
+    }
 
-        let window = max(2, Int((0.16 * shortSide / perimeter * Double(sampleCount)).rounded()))
-        let corners = cornerIndices(samples, window: window, minimumAngle: 52)
-        let boxCorners = corners.count == 3 ? cornerIndices(samples, window: window, minimumAngle: 42) : corners
-        if (4...5).contains(boxCorners.count), hasStraightRuns(samples, ink: loop, corners: boxCorners, span: shortSide) {
-            return .rectangle(loopBox)
+    /// The pen can pass its starting edge with a little space between the two runs.
+    /// Remove only a short, straight overlap and ask the ordinary fit about the rest.
+    private static func ovalWithOffsetEnds(_ ink: [Point], span: Double, matching priorJoin: Double?) -> MarkShape.Area? {
+        let offsets = pathOffsets(ink)
+        let last = ink[ink.count - 1]
+        let length = offsets[offsets.count - 1]
+        let budget = min(0.55 * span, 0.15 * length)
+        var join = 0.0
+        var separation = distance(ink[0], last)
+        for i in 1..<ink.count {
+            if offsets[i - 1] >= budget { break }
+            let fraction = projection(of: last, onto: ink[i - 1], to: ink[i])
+            let offset = offsets[i - 1] + fraction * (offsets[i] - offsets[i - 1])
+            let gap = distance(last, interpolate(ink[i - 1], ink[i], fraction: fraction))
+            if offset <= budget, gap < separation {
+                separation = gap
+                join = offset
+            }
         }
-        if corners.count == 3, hasStraightRuns(samples, ink: loop, corners: corners, span: shortSide) {
-            return .freeform
+        let tolerance = trimSeamTolerance(shortSide: span)
+        if let priorJoin, abs(join - priorJoin) > tolerance { return nil }
+        guard separation > tolerance, separation <= 0.20 * span,
+              join >= 2 * separation else { return nil }
+        var edge = 0
+        let contact = sample(ink, offsets: offsets, at: join, edge: &edge)
+        let beforeEnd = sample(ink, offsets: offsets, at: length - separation, edge: &edge)
+        let direction = Point(x: last.x + contact.x - ink[0].x, y: last.y + contact.y - ink[0].y)
+        let prefixEnd = offsets.firstIndex(where: { $0 >= join }) ?? ink.count
+        let chord = [ink[0], contact]
+        // A wobble before the pointer leaves its first 2 pt adds travel without
+        // advancing along the edge. Discount at most 3 pt of this backtracking.
+        let start = ink[..<prefixEnd].prefix { distance(ink[0], $0) <= 2 }
+        let backtracking = start.indices.last.map { offsets[$0] - distance(ink[0], ink[$0]) } ?? 0
+        let straightTravel = join - min(3, max(0, backtracking))
+        guard distance(ink[0], contact) >= 0.9 * straightTravel,
+              ink[..<prefixEnd].allSatisfy({ nearestGap(to: $0, on: chord) <= tolerance }),
+              distance(beforeEnd, last) >= 0.9 * separation,
+              turn(from: beforeEnd, through: last, to: direction) <= .pi / 4 else { return nil }
+        let circuit = clip(ink, offsets: offsets, to: join...length)
+        // The overlap is limited by the short side. Sampling it every half
+        // tolerance also bounds the number of point-in-polygon checks on dense ink.
+        let prefix = resample(ink, offsets: offsets, length: join, count: Int(ceil(2 * join / tolerance)))
+        let polygon = circuit + [contact]
+        guard !prefix.contains(where: { contains($0, polygon: polygon) && nearestGap(to: $0, on: polygon) > tolerance })
+        else { return nil }
+        let fit = recognizeArea(circuit, offsets: pathOffsets(circuit), interval: nil, allowForgivingOval: false)
+        guard case .ellipse = fit else { return nil }
+        return fit
+    }
+
+    private static func trimSeamTolerance(shortSide: Double) -> Double {
+        max(4, 0.05 * shortSide)
+    }
+
+    private static func cutsInterior(_ tail: [Point], of rim: Outline, tolerance: Double) -> Bool {
+        let offsets = pathOffsets(tail)
+        guard let length = offsets.last, length > 0 else { return false }
+        // Interpolate sparse tails as well as checking the ink samples.
+        let count = Int(min(1024, ceil(length / tolerance)))
+        let samples = resample(tail, offsets: offsets, length: length, count: count)
+        return (tail + samples).contains { point in
+            rim.contains(point) && !rim.isWithin(tolerance, of: point)
         }
-        guard corners.count <= 3 else { return .freeform }
-        return fittedOutline(oriented, in: orientedBox, displayedBounds: loopBox)
+    }
+
+    /// Whether the ink comes back within 4 pt of its own path around a second loop at least
+    /// 12 pt across and shorter than `maximumTravel`. A loop's width here is four times its
+    /// area over its travel, so a hairpin or retraced ink does not count.
+    private static func closesSecondLoop(_ ink: [Point], offsets: [Double], maximumTravel: Double) -> Bool {
+        // A circle encloses the most area for its travel.
+        guard let length = offsets.last, length >= 12 * .pi, maximumTravel >= 12 * .pi else { return false }
+        // Intervals of about 1 pt, so a small loop beside a long outline is judged as it is on its
+        // own. The cap is 65,536 intervals, 65,537 points including both ends, so past 65,536 pt
+        // of travel the intervals widen. Up to 512 intervals this is the whole check.
+        let count = Int(min(65_536, ceil(length)))
+        guard count > 512 else {
+            return returnsAroundSecondLoop(ink, offsets: offsets, length: length, count: count,
+                                           maximumTravel: maximumTravel, budget: .max) ?? false
+        }
+        // Ordinary ink visits at most a few nearby edges per sample. Ink that keeps doubling back
+        // within a few points visits hundreds, so past the budget use 512 intervals, as v11 did.
+        if let found = returnsAroundSecondLoop(ink, offsets: offsets, length: length, count: count,
+                                               maximumTravel: maximumTravel, budget: min(16 * count, 131_072)) {
+            return found
+        }
+        return returnsAroundSecondLoop(ink, offsets: offsets, length: length, count: 512,
+                                       maximumTravel: maximumTravel, budget: .max) ?? false
+    }
+
+    /// Checks the stroke at `count` even intervals, `count + 1` points including both ends.
+    /// Returns nil after visiting `budget` nearby edges.
+    private static func returnsAroundSecondLoop(_ ink: [Point], offsets: [Double], length: Double, count: Int,
+                                                maximumTravel: Double, budget: Int) -> Bool? {
+        let step = length / Double(count)
+        let origin = ink[0]
+        let samples = resample(ink, offsets: offsets, length: length, count: count).map {
+            Point(x: $0.x - origin.x, y: $0.y - origin.y)
+        }
+        // Running shoelace sums give the area of any stretch closed by its chord.
+        var sums = [0.0]
+        sums.reserveCapacity(samples.count)
+        for (a, b) in zip(samples, samples.dropFirst()) {
+            sums.append(sums[sums.count - 1] + a.x * b.y - b.x * a.y)
+        }
+        // Bucket earlier samples so each sample meets only the edges that start near it. Every
+        // sample lies within `length` of the origin and a cell is wider than one step, so cell
+        // coordinates stay within ±`count` and pack into one key.
+        let size = 4 + step
+        func key(_ point: Point) -> Int {
+            CellLists.key(column: Int((point.x / size).rounded(.down)), row: Int((point.y / size).rounded(.down)))
+        }
+        // Travel past an edge is at most twice the samples' path distance from it, so an edge
+        // fewer than 6π / step samples back cannot close a 12π loop. Add each edge only after that.
+        let delay = max(1, Int(6 * .pi / step) - 1)
+        var buckets = CellLists(count: samples.count)
+        var visits = 0
+        for end in samples.indices.dropFirst(1 + delay) {
+            buckets.insert(end - 1 - delay, at: key(samples[end - 1 - delay]))
+            let point = samples[end]
+            let home = key(point)
+            for dy in -1...1 {
+                for dx in -1...1 {
+                    var start = buckets.first(at: home + CellLists.key(column: dx, row: dy))
+                    while start >= 0 {
+                        defer { start = buckets.next(after: start) }
+                        visits += 1
+                        if visits > budget { return nil }
+                        let a = samples[start], b = samples[start + 1]
+                        let travel = Double(end - start - 1) * step + distance(point, b)
+                        guard travel >= 12 * .pi, travel <= maximumTravel,
+                              distance(point, interpolate(a, b, fraction: projection(of: point, onto: a, to: b))) <= 4
+                        else { continue }
+                        let enclosed = abs(sums[end] - sums[start + 1] + point.x * b.y - b.x * point.y) / 2
+                        if 4 * enclosed >= 12 * travel { return true }
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    /// Linked lists of sample indices keyed by grid cell, in an open-addressed table sized for
+    /// one cell per sample. Hashing a small integer key is much cheaper than a `Dictionary` lookup.
+    private struct CellLists {
+        private var keys: [Int]
+        private var heads: [Int]
+        private var links: [Int]
+        private let shift: Int
+        private let mask: Int
+
+        init(count: Int) {
+            var bits = 4
+            while 1 << bits < 2 * count { bits += 1 }
+            keys = Array(repeating: .min, count: 1 << bits)
+            heads = Array(repeating: -1, count: 1 << bits)
+            links = Array(repeating: -1, count: count)
+            shift = 64 - bits
+            mask = (1 << bits) - 1
+        }
+
+        /// Columns and rows within ±2^17 have distinct keys.
+        static func key(column: Int, row: Int) -> Int { row << 18 + column }
+
+        private func slot(_ key: Int) -> Int {
+            var slot = Int(truncatingIfNeeded: (UInt(bitPattern: key) &* 0x9E37_79B9_7F4A_7C15) >> UInt(shift))
+            while keys[slot] != key, keys[slot] != .min { slot = (slot + 1) & mask }
+            return slot
+        }
+
+        mutating func insert(_ item: Int, at key: Int) {
+            let slot = slot(key)
+            keys[slot] = key
+            links[item] = heads[slot]
+            heads[slot] = item
+        }
+
+        /// The most recent item in the cell, or -1.
+        func first(at key: Int) -> Int { heads[slot(key)] }
+        func next(after item: Int) -> Int { links[item] }
+    }
+
+    private static func isSimpleCircuit(_ ink: [Point]) -> Bool {
+        let next = Array(ink.dropFirst()) + [ink[0]]
+        var headings: [Double] = []
+        for (a, b) in zip(ink, next) {
+            guard a != b else { return false }
+            headings.append(atan2(b.y - a.y, b.x - a.x))
+        }
+        let fullTurn = 2 * Double.pi
+        let rotation = zip(headings, headings.dropFirst() + [headings[0]]).reduce(0.0) { sum, pair in
+            sum + (pair.1 - pair.0).remainder(dividingBy: fullTurn)
+        }
+        guard abs(abs(rotation) - fullTurn) < 1e-6 else { return false }
+        for i in 0..<(ink.count - 2) {
+            let end = i == 0 ? ink.count - 1 : ink.count
+            for j in (i + 2)..<end {
+                if segmentsIntersect(ink[i], next[i], ink[j], next[j]) { return false }
+            }
+        }
+        return true
+    }
+
+    private static func segmentsIntersect(_ a: Point, _ b: Point, _ c: Point, _ d: Point) -> Bool {
+        guard max(a.x, b.x) >= min(c.x, d.x), max(c.x, d.x) >= min(a.x, b.x),
+              max(a.y, b.y) >= min(c.y, d.y), max(c.y, d.y) >= min(a.y, b.y) else { return false }
+        func oppositeSides(_ p: Point, _ q: Point, of u: Point, _ v: Point) -> Bool {
+            let x = v.x - u.x, y = v.y - u.y
+            let pSide = x * (p.y - u.y) - y * (p.x - u.x)
+            let qSide = x * (q.y - u.y) - y * (q.x - u.x)
+            return min(pSide, qSide) <= 0 && max(pSide, qSide) >= 0
+        }
+        return oppositeSides(a, b, of: c, d) && oppositeSides(c, d, of: a, b)
+    }
+
+    private static func preservingOvalContour(in fit: MarkShape.Area, ink: [Point], hull: [Point],
+                                               dentLimit: Double, samples: [Point], seam: Point, diameter: Double,
+                                               seamDentAllowance: Double) -> MarkShape.Area {
+        guard case .ellipse = fit else { return seamDentAllowance > 0 ? .freeform : fit }
+        // Check raw points so a narrow notch cannot fall between fit samples.
+        let hullVertices = Set(hull)
+        let outline = Outline(hull)
+        guard ink.allSatisfy({ point in
+            if hullVertices.contains(point) || outline.isWithin(dentLimit, of: point) { return true }
+            // The opposite end of the loop can bend back toward the hook.
+            return min(distance(point, ink[0]), distance(point, ink[ink.count - 1])) <= seamDentAllowance
+                && outline.isWithin(seamDentAllowance, of: point)
+        }),
+              !hasLongFlatSide(samples, tolerance: 0.04 * diameter) else { return .freeform }
+        return hasSimpleOvalCircuit(samples, seam: seam, diameter: diameter) ? fit : .freeform
+    }
+
+    private static func hasSimpleOvalCircuit(_ samples: [Point], seam: Point, diameter: Double) -> Bool {
+        let circuit = stride(from: 0, to: samples.count, by: 2).map { samples[$0] }
+        if isSimpleCircuit(circuit) { return true }
+
+        // Bridge a twitch at the join. If the stroke comes back into the seam
+        // disk between two distant arcs, that visit belongs to the drawing.
+        let radius = trimSeamTolerance(shortSide: diameter)
+        let gaps = circuit.map { distance($0, seam) }
+        guard let firstArc = gaps.firstIndex(where: { $0 > 2 * radius }),
+              let lastArc = gaps.lastIndex(where: { $0 > 2 * radius }),
+              gaps[firstArc...lastArc].allSatisfy({ $0 > radius }) else { return false }
+        let outside = circuit.indices.filter { gaps[$0] > radius }.map { circuit[$0] }
+        return outside.count >= 3 && isSimpleCircuit(outside)
+    }
+
+    private static func hasLongFlatSide(_ samples: [Point], tolerance: Double) -> Bool {
+        let count = samples.count
+        let span = Int((0.32 * Double(count)).rounded())
+        // A D or half-disc has a chord along a substantial part of its
+        // perimeter. Allow jitter in that run without treating it as curved.
+        return samples.indices.contains { start in
+            let a = samples[start], b = samples[(start + span) % count]
+            let length = distance(a, b)
+            guard length > 0 else { return false }
+            let x = (b.x - a.x) / length, y = (b.y - a.y) / length
+            guard (1..<span).allSatisfy({ offset in
+                let p = samples[(start + offset) % count]
+                return abs(x * (p.y - a.y) - y * (p.x - a.x)) <= tolerance
+            }) else { return false }
+            // An oval may have a locally flat run. A flat side on a D
+            // also spans most of the contour's width along the chord.
+            var low = 0.0, high = length
+            for p in samples {
+                let along = x * (p.x - a.x) + y * (p.y - a.y)
+                low = min(low, along)
+                high = max(high, along)
+            }
+            return length >= 0.78 * (high - low)
+        }
+    }
+
+    private static func windsOnce(_ closed: [Point], original: [Point], around center: Point) -> Bool {
+        let circuit = angularTravel(closed, around: center)
+        let fullTurn = 2 * Double.pi
+        return abs(abs(circuit.net) - fullTurn) < 1e-6
+            && circuit.total <= 1.4 * fullTurn
+            && abs(angularTravel(original, around: center).net) <= 1.4 * fullTurn
     }
 
     private static func closedInterval(in ink: [Point], offsets: [Double], length: Double,
-                                       box: PointRect) -> ClosedRange<Double>? {
-        let endGap = distance(ink[0], ink[ink.count - 1])
-        guard endGap > 3.5 else { return nil }
+                                       box: PointRect, endGap: Double) -> ClosedRange<Double>? {
+        // A smaller gap cannot improve by the required 0.75 pt.
+        guard endGap > 0.75 else { return nil }
         let seamTolerance = max(4, 0.045 * hypot(box.size.width, box.size.height))
         // Find endpoints on either end of the ink, with at least 60% of the travel between them.
         // Project onto edges so a return between two samples can still close the loop.
@@ -185,18 +568,27 @@ public enum ShapeRecognizer {
         for start in [true, false] {
             let anchor = start ? ink[0] : ink[ink.count - 1]
             var leftAnchor = false
+            var minX = anchor.x, maxX = anchor.x, minY = anchor.y, maxY = anchor.y
             for step in 1..<ink.count {
                 let a = start ? step - 1 : ink.count - step
                 let b = start ? step : ink.count - step - 1
                 if leftAnchor {
                     let fraction = projection(of: anchor, onto: ink[a], to: ink[b])
-                    let gap = distance(anchor, interpolate(ink[a], ink[b], fraction: fraction))
+                    let contact = interpolate(ink[a], ink[b], fraction: fraction)
+                    let gap = distance(anchor, contact)
+                    let width = max(maxX, contact.x) - min(minX, contact.x)
+                    let height = max(maxY, contact.y) - min(minY, contact.y)
                     let seam = offsets[a] + (offsets[b] - offsets[a]) * fraction
                     let travel = start ? seam : length - seam
-                    if travel >= 32, travel < 0.6 * length, gap <= 4, gap < (best?.gap ?? .infinity) {
+                    if travel >= 32, travel < 0.6 * length,
+                       gap <= trimSeamTolerance(shortSide: min(width, height)), gap < (best?.gap ?? .infinity) {
                         best = (start ? 0...seam : seam...length, gap)
                     }
                 }
+                minX = min(minX, ink[b].x)
+                maxX = max(maxX, ink[b].x)
+                minY = min(minY, ink[b].y)
+                maxY = max(maxY, ink[b].y)
                 if distance(anchor, ink[b]) >= 12 { leftAnchor = true }
             }
         }
@@ -223,12 +615,16 @@ public enum ShapeRecognizer {
             && turn(from: last, through: first, to: after) > limit
     }
 
-    private static func cornerIndices(_ samples: [Point], window: Int, minimumAngle: Double) -> [Int] {
+    private static func localTurns(_ samples: [Point], window: Int) -> [Double] {
         let count = samples.count
-        let angles = samples.indices.map { i in
+        return samples.indices.map { i in
             turn(from: samples[(i - window + count) % count], through: samples[i],
                  to: samples[(i + window) % count])
         }
+    }
+
+    private static func cornerIndices(_ angles: [Double], window: Int, minimumAngle: Double) -> [Int] {
+        let count = angles.count
         return angles.indices.filter { i in
             angles[i] >= minimumAngle * .pi / 180 && (-window...window).allSatisfy { step in
                 let j = (i + step + count) % count
@@ -265,7 +661,7 @@ public enum ShapeRecognizer {
     }
 
     private static func fittedOutline(_ ink: [Point], in box: PointRect,
-                                      displayedBounds: PointRect) -> MarkShape.Area {
+                                      displayedBounds: PointRect, forgivingOval: Bool = false) -> MarkShape.Area {
         let a = box.size.width / 2, b = box.size.height / 2
         let offsets = pathOffsets(ink)
         guard a > 0, b > 0, let length = offsets.last, length > 0 else { return .freeform }
@@ -282,6 +678,7 @@ public enum ShapeRecognizer {
             rectangle += min(abs(a - u), abs(b - v)) / shortAxis
         }
         let count = Double(samples.count)
+        if forgivingOval { return oval / count <= 0.22 ? .ellipse(displayedBounds) : .freeform }
         if oval > 0.75 * rectangle {
             return rectangle / count <= 0.08 ? .rectangle(displayedBounds) : .freeform
         }
@@ -748,7 +1145,7 @@ public enum ShapeRecognizer {
         return hypot(x * low / (a * a + low), y * low / (b * b + low))
     }
 
-    private static func contains(_ point: Point, polygon: [Point]) -> Bool {
+    static func contains(_ point: Point, polygon: [Point]) -> Bool {
         var inside = false
         for (a, b) in zip(polygon, polygon.dropFirst()) where (a.y > point.y) != (b.y > point.y) {
             let edgeX = a.x + (b.x - a.x) * ((point.y - a.y) / (b.y - a.y))
@@ -757,10 +1154,130 @@ public enum ShapeRecognizer {
         return inside
     }
 
-    private static func nearestGap(to point: Point, on path: [Point]) -> Double {
+    static func nearestGap(to point: Point, on path: [Point]) -> Double {
         zip(path, path.dropFirst()).reduce(distance(point, path[0])) { best, edge in
             let fraction = projection(of: point, onto: edge.0, to: edge.1)
             return min(best, distance(point, interpolate(edge.0, edge.1, fraction: fraction)))
+        }
+    }
+
+    /// Gives the same answers as `nearestGap(to:on:) <= limit` and `contains(_:polygon:)` for one
+    /// path, but checks only the edges whose bounds share grid cells with the query. Dense ink
+    /// would otherwise compare every tail point with every edge of its loop. An edge whose bounds
+    /// cover many cells is checked on every query instead, so long jumps cannot fill the grid.
+    struct Outline {
+        private let path: [Point]
+        private let origin: Point
+        private let cell: Double
+        private let columns: Int
+        private let rows: Int
+        /// Grid cell `c` holds `edges[starts[c]..<starts[c + 1]]`. Edge `i` runs from `path[i]` to `path[i + 1]`.
+        private var starts: [Int] = []
+        private var edges: [Int] = []
+        private var longEdges: [Int] = []
+
+        init(_ path: [Point]) {
+            let box = ShapeRecognizer.bounds(of: path, first: path[0])
+            let side = min(128, max(1, Int(Double(path.count).squareRoot())))
+            let extent = max(box.size.width, box.size.height)
+            self.path = path
+            origin = box.origin
+            cell = extent > 0 ? extent / Double(side) : 1
+            columns = min(side, Int(box.size.width / cell) + 1)
+            rows = min(side, Int(box.size.height / cell) + 1)
+            longEdges = path.indices.dropLast().filter { cells(of: $0).count > 16 }
+            var counts = Array(repeating: 0, count: columns * rows + 1)
+            forEachCell { _, cell in counts[cell + 1] += 1 }
+            for index in counts.indices.dropFirst() { counts[index] += counts[index - 1] }
+            var next = counts
+            var edges = Array(repeating: 0, count: counts[counts.count - 1])
+            forEachCell { edge, cell in
+                edges[next[cell]] = edge
+                next[cell] += 1
+            }
+            starts = counts
+            self.edges = edges
+        }
+
+        func isWithin(_ limit: Double, of point: Point) -> Bool {
+            func reaches(_ edge: Int) -> Bool {
+                let a = path[edge], b = path[edge + 1]
+                let fraction = ShapeRecognizer.projection(of: point, onto: a, to: b)
+                return ShapeRecognizer.distance(point, ShapeRecognizer.interpolate(a, b, fraction: fraction)) <= limit
+            }
+            if ShapeRecognizer.distance(point, path[0]) <= limit || longEdges.contains(where: reaches) { return true }
+            // Search outward from the point's cell and stop at the first edge in reach.
+            // The slack only adds candidates, so rounding cannot skip an edge a full scan would count.
+            let reach = limit + 1e-6
+            let left = column(point.x - reach), right = column(point.x + reach)
+            let top = row(point.y - reach), bottom = row(point.y + reach)
+            let x = column(point.x), y = row(point.y)
+            for ring in 0...max(x - left, right - x, y - top, bottom - y) {
+                for cellRow in max(top, y - ring)...min(bottom, y + ring) {
+                    // The ring's first and last rows are whole. Rows between them add only their ends.
+                    let skip = abs(cellRow - y) == ring ? 1 : 2 * ring
+                    for cellColumn in stride(from: x - ring, through: x + ring, by: skip)
+                    where (left...right).contains(cellColumn) {
+                        let cell = cellRow * columns + cellColumn
+                        if edges[starts[cell]..<starts[cell + 1]].contains(where: reaches) { return true }
+                    }
+                }
+            }
+            return false
+        }
+
+        func contains(_ point: Point) -> Bool {
+            var inside = false
+            func cross(_ edge: Int) {
+                let a = path[edge], b = path[edge + 1]
+                guard (a.y > point.y) != (b.y > point.y) else { return }
+                let edgeX = a.x + (b.x - a.x) * ((point.y - a.y) / (b.y - a.y))
+                if point.x < edgeX { inside.toggle() }
+            }
+            longEdges.forEach(cross)
+            let cellRow = row(point.y)
+            for cellColumn in 0..<columns {
+                let cell = cellRow * columns + cellColumn
+                // Count an edge that spans several cells once, in its leftmost cell.
+                for edge in edges[starts[cell]..<starts[cell + 1]]
+                where column(min(path[edge].x, path[edge + 1].x)) == cellColumn {
+                    cross(edge)
+                }
+            }
+            return inside
+        }
+
+        /// The rows and columns of grid cells that the bounds of edge `edge` cover.
+        private func cells(of edge: Int) -> (rows: ClosedRange<Int>, columns: ClosedRange<Int>, count: Int) {
+            let a = path[edge], b = path[edge + 1]
+            let rows = row(min(a.y, b.y))...row(max(a.y, b.y))
+            let columns = column(min(a.x, b.x))...column(max(a.x, b.x))
+            return (rows, columns, rows.count * columns.count)
+        }
+
+        private func forEachCell(_ body: (_ edge: Int, _ cell: Int) -> Void) {
+            var long = longEdges.makeIterator(), nextLong = long.next()
+            for edge in path.indices.dropLast() {
+                if edge == nextLong {
+                    nextLong = long.next()
+                    continue
+                }
+                let span = cells(of: edge)
+                for cellRow in span.rows {
+                    for cellColumn in span.columns {
+                        body(edge, cellRow * columns + cellColumn)
+                    }
+                }
+            }
+        }
+
+        // Both clamp to the grid and never decrease as the coordinate grows.
+        private func column(_ x: Double) -> Int {
+            Int(min(Double(columns - 1), max(0, ((x - origin.x) / cell).rounded(.down))))
+        }
+
+        private func row(_ y: Double) -> Int {
+            Int(min(Double(rows - 1), max(0, ((y - origin.y) / cell).rounded(.down))))
         }
     }
 

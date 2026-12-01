@@ -24,14 +24,13 @@ final class ExportCalibrationTests: XCTestCase {
             let session = try Session(strokes: [stroke, deleted], frames: [frame])
             let message = MessageBuilder.build(session: session)
             let result = Export.write(session: session, message: message, originals: [:], to: folder)
-            XCTAssertTrue(result.messageWritten)
             XCTAssertTrue(result.failedFiles.isEmpty)
             XCTAssertFalse(result.attachments.contains("strokes.json"))
             XCTAssertNil(result.imageData["strokes.json"])
             let data = try Data(contentsOf: folder.appendingPathComponent("strokes.json"))
             XCTAssertLessThan(data.count, Export.strokeDataLimit)
             let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-            XCTAssertEqual(object["version"] as? Int, 3)
+            XCTAssertEqual(object["version"] as? Int, 5)
             XCTAssertEqual(object["recognizerVersion"] as? String, ShapeRecognizer.version)
             let records = try XCTUnwrap(object["strokes"] as? [[String: Any]])
             XCTAssertEqual(records.count, 1)
@@ -52,6 +51,7 @@ final class ExportCalibrationTests: XCTestCase {
             XCTAssertEqual(samples.count, 5000)
             XCTAssertEqual(samples.first, ["x": 0, "y": points[0].y * 500])
             XCTAssertEqual(samples.last, ["x": 800, "y": points[0].y * 500])
+            XCTAssertEqual(record["badgeAnchor"] as? [String: Double], ["x": 0, "y": points[0].y * 500])
             for (index, sample) in samples.enumerated() {
                 let source = Int((Double(index) * 5000 / 4999).rounded())
                 XCTAssertEqual(try XCTUnwrap(sample["x"]), points[source].x * 800)
@@ -174,11 +174,9 @@ final class ExportCalibrationTests: XCTestCase {
             let pin = try session.beginStroke(at: 0, frame: frame.id, firstPoint: NormalizedPoint(x: 0.2, y: 0.3))
             session.endStroke(id: pin, at: 0.5)
             let message = MessageBuilder.build(session: session)
-            let result = Export.write(session: session, message: message, originals: [:], to: parent)
-            XCTAssertTrue(result.messageWritten)
             let approval = ApprovalExport(id: UUID(), folder: source, text: message.text, attachments: [],
                                           imageData: [], marks: [], spokenSummary: "", hudAnchor: .zero,
-                                          finishStartedAt: 0)
+                                          finishStartedAt: 0, finishedAt: Date())
             let exports = ExportStore(temporary: parent)
             let recovered = try await exports.recover(approval)
             XCTAssertEqual(try Data(contentsOf: recovered.folder.appendingPathComponent("strokes.json")), bytes)
@@ -193,8 +191,7 @@ final class ExportCalibrationTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: item.appendingPathComponent("strokes.json")), bytes)
             XCTAssertEqual(try Data(contentsOf: item.appendingPathComponent("debug/voice.json")), voice)
             let agentMessage = try String(contentsOf: item.appendingPathComponent("message-for-agent.md"), encoding: .utf8)
-            let exportedMessage = try String(contentsOf: parent.appendingPathComponent("message.md"), encoding: .utf8)
-            XCTAssertEqual(agentMessage, exportedMessage)
+            XCTAssertEqual(agentMessage, message.text)
             XCTAssertTrue(agentMessage.contains("- [1] (point) → mark-1.png"))
             let manifest = try OutboxManifest.decoder().decode(OutboxManifest.self,
                 from: Data(contentsOf: item.appendingPathComponent("manifest.json")))
@@ -231,7 +228,6 @@ final class ExportCalibrationTests: XCTestCase {
             let session = Session()
             let result = Export.write(session: session, message: MessageBuilder.build(session: session),
                                       originals: [:], to: folder)
-            XCTAssertTrue(result.messageWritten)
             XCTAssertTrue(result.failedFiles.isEmpty)
         }
     }
@@ -244,7 +240,7 @@ final class ExportCalibrationTests: XCTestCase {
                                                     withIntermediateDirectories: false)
             let approval = ApprovalExport(id: UUID(), folder: source, text: "Synthetic text", attachments: [],
                                           imageData: [], marks: [], spokenSummary: "", hudAnchor: .zero,
-                                          finishStartedAt: 0)
+                                          finishStartedAt: 0, finishedAt: Date())
             let exports = ExportStore(temporary: parent)
             let recovered = try await exports.recover(approval)
             XCTAssertTrue(FileManager.default.fileExists(atPath: recovered.folder.appendingPathComponent("message-for-agent.md").path))
@@ -299,7 +295,6 @@ final class ExportCalibrationTests: XCTestCase {
             XCTAssertThrowsError(try Export.strokeData(session: session))
             let result = Export.write(session: session, message: MessageBuilder.build(session: session),
                                       originals: [:], to: parent)
-            XCTAssertTrue(result.messageWritten)
             XCTAssertTrue(result.failedFiles.isEmpty)
             XCTAssertFalse(FileManager.default.fileExists(atPath: parent.appendingPathComponent("strokes.json").path))
 

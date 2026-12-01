@@ -40,7 +40,7 @@ The PNGs are on the clipboard as files too. Terminal agents read the paths, and 
 
 ## Install
 
-You need macOS 26 or later and Xcode 26 or later, selected with `xcode-select`. Pilcrow is tested on Apple silicon. Signed downloads are tracked in [#1](https://github.com/umarali/pilcrow/issues/1).
+You need macOS 26 or later and Xcode 26 or later, selected with `xcode-select`. Pilcrow is tested on Apple silicon. Signed, notarized downloads will be on [Releases](https://github.com/umarali/pilcrow/releases) from the first tagged version ([#1](https://github.com/umarali/pilcrow/issues/1)). They are for Apple silicon only. Move `Pilcrow.app` to `/Applications` before you open it the first time, so the MCP setup command in Settings points at a path that lasts.
 
 ```bash
 git clone https://github.com/umarali/pilcrow.git
@@ -56,7 +56,7 @@ Without a signing identity, the build is signed ad hoc, and macOS may ask for Sc
 
 1. Press **⌥D**. The first time, Settings opens: click **Open Settings ↗** on the Screen Recording card and allow Pilcrow. For voice, click **Turn On…** under Microphone.
 2. Press **⌥D** again. Hold **⇧** and draw while you talk; ⇧-click drops a pin. Release ⇧ to use the app underneath. **⌘Z** undoes the last mark.
-3. Press **Esc**, then **⌘V** in your agent. Click the receipt that appears to review the crops, or to send the capture to Claude Code or Codex in Terminal.
+3. Press **Esc**, then **⌘V** in your agent. Click the receipt that appears to review the crops, or to send the capture to Claude Code or Codex in your terminal.
 
 The [user guide](docs/using-pilcrow.md) covers shapes, arrows, voice and Review.
 
@@ -89,7 +89,7 @@ See [#2](https://github.com/umarali/pilcrow/issues/2) and the [open issues](http
 ## Documentation
 
 - [User guide](docs/using-pilcrow.md): marks, shapes, arrows, voice, Review, Settings
-- [Agents](docs/agents.md): message format, pasting, Terminal sends, MCP
+- [Agents](docs/agents.md): message format, pasting, terminal sends, MCP
 - [Privacy](docs/privacy.md): permissions, storage, what leaves your Mac
 - [Contributing](CONTRIBUTING.md), [Architecture](docs/architecture.md), [Building](docs/building.md), [Manual testing](docs/manual-testing.md)
 - [Decision log](docs/decisions.md): why Pilcrow works the way it does

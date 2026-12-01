@@ -25,10 +25,12 @@ Every mark gets a number badge in your Pilcrow colour. A finished mark's number 
 | ⇧-click | A **point**: a pin on one spot |
 | A rough rectangle | A tidy **box** |
 | A rough circle or ellipse | A tidy **oval** or **circle** |
-| Any other closed loop | An **area**: your ink, as drawn |
+| A deeply indented or irregular closed loop | An **area**: your ink, as drawn |
 | A line | Your ink, or an **arrow** (see below) |
 
-Pilcrow tidies a shape only when it is confident. If it isn't sure, your ink stays as drawn. A loop with a long tail also keeps its ink.
+If you draw an oval and finish alongside the starting edge, Pilcrow can tidy the loop even when the two ends miss each other.
+
+You can start a circle a little inside the rim, move out and circle back to the join. You can also finish with a short inward hook. The same works at a clear box corner. On a 100 pt circle, an inside hook can go up to 30 pt deep and travel up to 50 pt if the loop closes tightly. Pilcrow can trim an outside lead-in up to about a fifth of the loop's perimeter, so the stem of a p, b or 6 stays. A circle that runs on past its start is tidied while the extra ink follows the rim, and keeps its ink if it drifts away, whichever way you drew it. A long line ending in a small loop, a second small loop beside the join, a strike through a circle, or a heart with a deep cleft keeps its ink. A squat heart with a shallow cleft can still be tidied into an oval.
 
 ### Arrows
 
@@ -44,6 +46,8 @@ A fairly straight line becomes an arrow when it starts or ends at another mark, 
 ## Talking
 
 Turn voice on in Settings with **Turn On…** under Microphone. Pilcrow asks for microphone access and downloads Apple's on-device speech model if needed. After that, voice starts with every session, and the pill shows a level dot. Transcription runs on your Mac, in your system language if Apple supports it and US English otherwise. Pilcrow never saves audio.
+
+As you talk, your latest words appear beside the pill. Dim words can still change and bright words are final. When you pause, the newest settled instruction briefly shows which marks got it. You'll see up to three numbered badges and a `+N` count for any others.
 
 Talk naturally, and Pilcrow assigns your words to marks by timing:
 
@@ -65,11 +69,11 @@ Click the receipt, or choose **Review last capture…** from the menu, to open *
 | Action | What it does |
 |---|---|
 | **Copy** | Copies the capture again |
-| **Claude Code** / **Codex** | Opens Terminal and starts that agent in your project with the capture. The first time, Pilcrow asks which project folder. The chevron next to the button changes it. |
+| **Claude Code** / **Codex** | Opens your terminal and starts that agent in your project with the capture. Pilcrow uses Terminal, or iTerm2, Ghostty 1.3 or later, or Warp if that's what opens `.command` files on your Mac ([which terminal](agents.md#which-terminal)). The first time, Pilcrow asks which project folder. The chevron next to the button changes it. |
 | **Show in Finder** | Reveals the capture folder |
 | **Discard** | Deletes the capture. It also clears the clipboard, unless you have copied something else since. |
 
-Esc or ⌘W closes Review and hides Pilcrow. Review only holds the last capture since Pilcrow launched. Older captures are in the outbox folder.
+Esc or ⌘W closes Review and hides Pilcrow. Review only holds the last capture since Pilcrow launched. Captures expire after 24 hours, but one open in Review stays until you close it. If the last capture has already expired or been cleared, the ¶ menu says it's no longer available. Earlier captures from the last 24 hours are in the outbox folder.
 
 ## Settings
 
@@ -79,11 +83,12 @@ Esc or ⌘W closes Review and hides Pilcrow. Review only holds the last capture 
 - **Agent setup.** Copy the one-line command that lets Claude Code or Codex fetch captures over MCP. See [Agents](agents.md).
 - **Colour.** Choose from seven colours for ink, badges and the active menu bar icon. Ink keeps a thin white halo so it stays readable on any background.
 - **Permissions.** When Screen Recording or the microphone is off, a card above the steps shows a button to fix it. When both are on, a green check shows at the bottom.
-- **Captures.** **Show** opens the outbox folder. **Clear** deletes every capture now, but leaves the clipboard alone.
+- **Captures.** **Show** opens the outbox folder. **Clear** deletes every capture now, recovery copies included, but leaves the clipboard alone.
 
 ## Troubleshooting
 
 - **Pilcrow asks for Screen Recording after every rebuild.** The build is signed ad hoc. Sign it with a stable identity, as described in [Building](building.md#local-signing).
 - **Settings still says Screen Recording is off after you turned it on.** macOS sometimes applies the change only after a restart. Use the reopen option Pilcrow offers.
+- **Pilcrow isn't in System Settings' Screen Recording list.** This happens after the permission is reset or Pilcrow is removed from the list. Click **Open Settings ↗** in Pilcrow's Settings. Pilcrow asks macOS again, which adds it back.
 - **Your shape wasn't tidied.** That is deliberate when Pilcrow isn't sure. If you think it should have been, add the capture's `strokes.json` to [#3](https://github.com/umarali/pilcrow/issues/3). It holds only stroke points and timing.
 - **Words went to the wrong mark.** Draw as you say the key word, or say the sentence just before you draw. To help tune the timing, add `debug/voice.json` to [#4](https://github.com/umarali/pilcrow/issues/4). It contains your recognized words, so reproduce the problem with words you're happy to share.
